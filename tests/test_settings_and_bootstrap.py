@@ -22,10 +22,17 @@ from pinterest_art_bot.state.sqlite import SqliteStateRepository
 
 
 def settings(tmp_path: Path, **overrides) -> Settings:
-    """Isolated settings pointing at a temporary state database."""
+    """Isolated settings pointing at temporary runtime state.
+
+    ``scheduler_lock_path`` must be isolated here too: Scheduler falls back to
+    ``ProcessLock(Path(settings.scheduler_lock_path))``, so without this a test
+    that actually reaches ``acquire()`` rewrites the repository's real
+    ``data/scheduler.lock``.
+    """
     base = {
         "_env_file": None,
         "state_db_path": str(tmp_path / "state.db"),
+        "scheduler_lock_path": str(tmp_path / "scheduler.lock"),
         "boards_config_path": str(Path("config/boards.yaml")),
     }
     base.update(overrides)
@@ -234,6 +241,60 @@ class TestSchedulerLockIntegration:
         scheduler = Scheduler(app.runner, app.state_repo, app.settings)
         scheduler.release()  # must not raise
         app.close()
+
+    def test_helper_isolates_the_scheduler_lock_path(self, tmp_path):
+        """Tests must never point the scheduler at the repository's real lock."""
+        config = settings(tmp_path)
+        assert Path(config.scheduler_lock_path).parent == tmp_path
+
+    def test_production_default_lock_path_is_unchanged(self):
+        """Isolation is a test concern; the shipped default must stay put."""
+        default = Settings(_env_file=None).scheduler_lock_path  # type: ignore[call-arg]
+        assert default == "data/scheduler.lock"
+
+    def test_running_the_loop_does_not_touch_the_repo_lock(self, tmp_path):
+        """A full scheduler run must leave the repository's runtime lock alone.
+
+        Scheduler falls back to ProcessLock(settings.scheduler_lock_path), so a
+        helper that failed to isolate the path would rewrite the real lock file
+        and this test would fail.
+        """
+        # Anchored to the repo root, not the CWD, so the assertion cannot pass
+        # vacuously when pytest is run from a subdirectory.
+        repo_root = Path(__file__).resolve().parents[1]
+        repo_lock = repo_root / "data" / "scheduler.lock"
+        before = repo_lock.read_bytes() if repo_lock.exists() else None
+
+        app = build_application(
+            settings(
+                tmp_path,
+                pinterest_production_schedule_enabled=True,
+                scheduler_max_iterations=1,
+                scheduler_interval_seconds=1,
+                default_museum="artic",
+            )
+        )
+
+        from pinterest_art_bot.pipeline.models import PipelineRunSummary
+
+        async def fake_run(request: DiscoveryRequest):
+            return PipelineRunSummary(run_id="run_x", museum=request.museum)
+
+        app.runner.run = fake_run  # type: ignore[method-assign]
+        scheduler = Scheduler(app.runner, app.state_repo, app.settings)
+        try:
+            asyncio.run(scheduler.run_forever())
+            after = repo_lock.read_bytes() if repo_lock.exists() else None
+        finally:
+            # On a regression the run rewrites the repo lock. Put it back, so a
+            # failing test cannot leave the real runtime state altered.
+            if before is None:
+                repo_lock.unlink(missing_ok=True)
+            elif not repo_lock.exists() or repo_lock.read_bytes() != before:
+                repo_lock.write_bytes(before)
+            app.close()
+
+        assert after == before, "tests must not write the repository's data/scheduler.lock"
 
 
 class TestNewSettings:

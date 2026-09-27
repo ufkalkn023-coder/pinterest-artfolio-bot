@@ -43,6 +43,14 @@ Thumbs.db
 *.db
 *.sqlite
 *.sqlite3
+# SQLite WAL sidecars: <db>-wal / <db>-shm. These do not end in the extension
+# the rules above match, and WAL mode is enabled (state/sqlite.py).
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 data/state/
 
 # Scheduler single-instance lock (runtime PID file, see pipeline/lock.py)
