@@ -484,3 +484,175 @@ class TestPreflight:
         blockers = [c for c in payload["checks"] if c["status"] == "blocker"]
         assert blockers
         assert all(check["remedy"] for check in blockers), "a blocker must say what to do"
+
+
+class TestScheduleLockLifecycle:
+    """`schedule` must not leave a lock file behind, and must not double-release.
+
+    The CLI previously released the lock in its own `finally`. `run_forever()`
+    is now the single owner, so these pin both halves of that contract at the
+    CLI boundary: the file is gone afterwards, and release is called once.
+    """
+
+    def test_release_is_called_exactly_once_by_the_cli_path(self, monkeypatch, tmp_path, capsys):
+        """Guards against the `finally: scheduler.release()` returning."""
+        from pathlib import Path
+
+        from pinterest_art_bot.pipeline.lock import ProcessLock as RealLock
+
+        lock = tmp_path / "cli.lock"
+        calls: list[int] = []
+        original = RealLock.release
+
+        def counting_release(self):
+            calls.append(1)
+            original(self)
+
+        monkeypatch.setattr(RealLock, "release", counting_release)
+
+        self._run_schedule(monkeypatch, tmp_path)
+
+        assert len(calls) == 1, f"the lock must be released exactly once, got {len(calls)}"
+        assert Path(lock).exists() is False
+
+    def test_lock_unavailable_path_leaves_the_other_lock_alone(self, monkeypatch, tmp_path, capsys):
+        """A second scheduler is refused, and the first one's lock survives."""
+        from pathlib import Path
+
+        from pinterest_art_bot.pipeline.lock import ProcessLock
+
+        lock_path = tmp_path / "cli.lock"
+        holder = ProcessLock(lock_path)
+        holder.acquire()
+        try:
+            result = self._run_schedule(monkeypatch, tmp_path, lock_path=lock_path)
+            assert result == EXIT_BLOCKED
+            assert "already running" in capsys.readouterr().err
+            assert Path(lock_path).exists() is True
+            assert Path(lock_path).read_text().strip() == str(__import__("os").getpid())
+        finally:
+            holder.release()
+
+    def test_keyboard_interrupt_path_leaves_no_lock_file(self, monkeypatch, tmp_path, capsys):
+        """Ctrl-C during the run must still release, via run_forever's finally."""
+        from pathlib import Path
+
+        import pinterest_art_bot.cli as cli_module
+        from pinterest_art_bot.pipeline.models import DiscoveryRequest
+
+        lock = tmp_path / "cli.lock"
+        base = {
+            "_env_file": None,
+            "state_db_path": str(tmp_path / "state.db"),
+            "scheduler_lock_path": str(lock),
+            "boards_config_path": str(tmp_path / "boards.yaml"),
+            "default_museum": "artic",
+            "pinterest_production_schedule_enabled": True,
+            "scheduler_max_iterations": 0,
+            "scheduler_interval_seconds": 1,
+        }
+        monkeypatch.setattr(cli_module, "get_settings", lambda: Settings(**base))  # type: ignore[arg-type]
+        original_build = cli_module.build_application
+
+        def interrupting_build(settings):
+            app = original_build(settings)
+
+            async def interrupted_run(request: DiscoveryRequest):
+                raise KeyboardInterrupt
+
+            app.runner.run = interrupted_run  # type: ignore[method-assign]
+            return app
+
+        monkeypatch.setattr(cli_module, "build_application", interrupting_build)
+
+        assert cli_module.main(["schedule"]) == EXIT_OK
+        capsys.readouterr()
+        assert Path(lock).exists() is False, "an interrupted run must still release"
+
+    def _run_schedule(self, monkeypatch, tmp_path, **overrides):
+        import pinterest_art_bot.cli as cli_module
+        from pinterest_art_bot.cli import main as cli_main
+
+        base = {
+            "_env_file": None,
+            "state_db_path": str(tmp_path / "state.db"),
+            "scheduler_lock_path": str(overrides.pop("lock_path", tmp_path / "cli.lock")),
+            "boards_config_path": str(tmp_path / "boards.yaml"),
+            "default_museum": "artic",
+            "pinterest_production_schedule_enabled": True,
+            "scheduler_max_iterations": 1,
+            "scheduler_interval_seconds": 1,
+        }
+        base.update(overrides)
+        config = Settings(**base)  # type: ignore[arg-type]
+        monkeypatch.setattr(cli_module, "get_settings", lambda: config)
+
+        original = cli_module.build_application
+
+        def fake_build(settings):
+            app = original(settings)
+            from pinterest_art_bot.pipeline.models import (
+                DiscoveryRequest,
+                PipelineRunSummary,
+            )
+
+            async def fake_run(request: DiscoveryRequest):
+                return PipelineRunSummary(run_id="run_x", museum=request.museum)
+
+            app.runner.run = fake_run  # type: ignore[method-assign]
+            return app
+
+        monkeypatch.setattr(cli_module, "build_application", fake_build)
+        return cli_main(["schedule"])
+
+    def test_lock_is_held_during_the_run_and_released_after(self, monkeypatch, tmp_path, capsys):
+        """The scheduler really takes the lock, then gives it back."""
+
+        from pinterest_art_bot.pipeline.models import DiscoveryRequest, PipelineRunSummary
+
+        lock = tmp_path / "cli.lock"
+        observed: list[bool] = []
+
+        import pinterest_art_bot.cli as cli_module
+
+        base = {
+            "_env_file": None,
+            "state_db_path": str(tmp_path / "state.db"),
+            "scheduler_lock_path": str(lock),
+            "boards_config_path": str(tmp_path / "boards.yaml"),
+            "default_museum": "artic",
+            "pinterest_production_schedule_enabled": True,
+            "scheduler_max_iterations": 1,
+            "scheduler_interval_seconds": 1,
+        }
+        monkeypatch.setattr(cli_module, "get_settings", lambda: Settings(**base))  # type: ignore[arg-type]
+
+        original_build = cli_module.build_application
+
+        def spy_build(settings):
+            app = original_build(settings)
+
+            async def observing_run(request: DiscoveryRequest):
+                observed.append(lock.exists())
+                return PipelineRunSummary(run_id="run_x", museum=request.museum)
+
+            app.runner.run = observing_run  # type: ignore[method-assign]
+            return app
+
+        monkeypatch.setattr(cli_module, "build_application", spy_build)
+
+        assert cli_module.main(["schedule"]) == EXIT_OK
+        capsys.readouterr()
+
+        assert observed == [True], "the scheduler must hold the lock while iterating"
+        assert lock.exists() is False, "and release it when the run ends"
+
+    def test_still_blocked_when_schedule_switch_is_off(self, monkeypatch, tmp_path, capsys):
+        from pathlib import Path
+
+        lock = tmp_path / "cli.lock"
+        result = self._run_schedule(
+            monkeypatch, tmp_path, pinterest_production_schedule_enabled=False
+        )
+        assert result == EXIT_BLOCKED
+        assert Path(lock).exists() is False

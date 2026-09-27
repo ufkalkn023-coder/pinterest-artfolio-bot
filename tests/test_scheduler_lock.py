@@ -1,10 +1,22 @@
 """Tests for the single-instance scheduler lock."""
 
+import asyncio
 import os
+from types import SimpleNamespace
 
 import pytest
 
 from pinterest_art_bot.pipeline.lock import LockUnavailableError, ProcessLock
+from pinterest_art_bot.pipeline.scheduler import ScheduledRunResult, Scheduler
+
+
+class _StubRunner:
+    """Stand-in for PipelineRunner; the loop body is always stubbed in these tests."""
+
+    pinterest_client = None
+
+    async def run(self, request):
+        raise AssertionError("these tests must not reach the pipeline")
 
 
 class TestAcquisition:
@@ -93,4 +105,309 @@ class TestStaleLocks:
         lock = ProcessLock(tmp_path / "scheduler.lock")
         with pytest.raises(RuntimeError), lock:
             raise RuntimeError("run failed")
+        assert lock.path.exists() is False
+
+
+class _CountingLock(ProcessLock):
+    """ProcessLock that records how many times release was called."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.acquire_calls = 0
+        self.release_calls = 0
+
+    def acquire(self) -> None:
+        self.acquire_calls += 1
+        super().acquire()
+
+    def release(self) -> None:
+        self.release_calls += 1
+        super().release()
+
+
+class TestSchedulerLockLifecycle:
+    """`Scheduler.run_forever()` owns the lock: acquire once, release once.
+
+    A graceful exit must not leave a dead PID behind. A hard crash still does,
+    and `ProcessLock`'s stale-PID reclamation is what recovers from that.
+    """
+
+    def _scheduler(self, lock_path, *, iterations=1, interval=1, runner=None):
+        """A scheduler wired to a temp lock, with the loop body stubbed."""
+        config = SimpleNamespace(
+            can_schedule=True,
+            scheduler_interval_seconds=interval,
+            scheduler_max_iterations=iterations,
+            default_museum="artic",
+            default_museum_limit=1,
+            can_publish=False,
+            pipeline_max_pages=1,
+        )
+        return Scheduler(
+            runner or _StubRunner(),
+            None,  # type: ignore[arg-type]  # _reconcile is never reached
+            config,  # type: ignore[arg-type]
+            lock=ProcessLock(lock_path),
+        )
+
+    @staticmethod
+    def _fast_run_once():
+        """Replace the loop body so tests never touch the pipeline."""
+
+        async def run_once(iteration: int = 1):
+            return ScheduledRunResult(
+                iteration=iteration,
+                museum="artic",
+                published=0,
+                ambiguous=0,
+                errors=0,
+                pinterest_writes=0,
+            )
+
+        return run_once
+
+    def test_iteration_cap_exit_releases_the_lock(self, tmp_path):
+        """A) Normal capped exit leaves no lock file behind."""
+        path = tmp_path / "scheduler.lock"
+        scheduler = self._scheduler(path)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+
+        asyncio.run(scheduler.run_forever())
+
+        assert path.exists() is False, "a graceful exit must not leave a dead PID lock"
+
+    def test_stop_request_before_start_releases_the_lock(self, tmp_path):
+        """The zero-iteration exit path is a real exit path too."""
+        path = tmp_path / "scheduler.lock"
+        scheduler = self._scheduler(path, iterations=0)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+        scheduler.request_stop()
+
+        results = asyncio.run(scheduler.run_forever())
+
+        assert results == []
+        assert path.exists() is False
+
+    def test_stop_requested_mid_run_releases_the_lock(self, tmp_path):
+        path = tmp_path / "scheduler.lock"
+        scheduler = self._scheduler(path, iterations=0)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+
+        async def stop_after_first(iteration: int = 1):
+            scheduler.request_stop()
+            return ScheduledRunResult(iteration, "artic", 0, 0, 0, 0)
+
+        scheduler.run_once = stop_after_first  # type: ignore[method-assign]
+        asyncio.run(scheduler.run_forever())
+
+        assert path.exists() is False
+
+    def test_exception_propagates_and_still_releases(self, tmp_path):
+        """B) The original exception must escape unchanged, lock released."""
+        path = tmp_path / "scheduler.lock"
+        scheduler = self._scheduler(path)
+
+        async def boom(iteration: int = 1):
+            raise RuntimeError("iteration exploded")
+
+        scheduler.run_once = boom  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="iteration exploded"):
+            asyncio.run(scheduler.run_forever())
+
+        assert path.exists() is False, "an exception path must still release the lock"
+
+    def test_cancellation_propagates_and_still_releases(self, tmp_path):
+        """C) asyncio.CancelledError escapes and the lock is released."""
+        path = tmp_path / "scheduler.lock"
+        scheduler = self._scheduler(path, iterations=0)
+        entered = asyncio.Event()
+
+        async def hang(iteration: int = 1):
+            entered.set()
+            await asyncio.sleep(3600)
+
+        scheduler.run_once = hang  # type: ignore[method-assign]
+
+        async def scenario():
+            task = asyncio.create_task(scheduler.run_forever())
+            # Wait until the lock is actually held before cancelling, so the
+            # test never depends on a fixed sleep.
+            # Bounded so a regression fails instead of hanging CI.
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert path.exists() is True
+            task.cancel()
+            # Bounded: a regression that swallowed CancelledError would hang here.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+        asyncio.run(scenario())
+
+        assert path.exists() is False, "cancellation must still release the lock"
+
+    def test_failed_acquisition_does_not_remove_the_other_lock(self, tmp_path):
+        """D) A scheduler that never acquired the lock must never release it."""
+        path = tmp_path / "scheduler.lock"
+        holder = ProcessLock(path)
+        holder.acquire()
+        try:
+            scheduler = self._scheduler(path)
+            with pytest.raises(LockUnavailableError):
+                asyncio.run(scheduler.run_forever())
+
+            # The holder's lock is intact, still naming a live process.
+            assert path.exists() is True
+            assert path.read_text().strip() == str(os.getpid())
+
+            # And the blocked scheduler did not claim ownership of it.
+            scheduler.release()
+            assert path.exists() is True
+        finally:
+            holder.release()
+
+    def test_stale_lock_is_still_reclaimed_after_a_hard_crash(self, tmp_path):
+        """E) Stale-PID reclamation remains necessary and unchanged.
+
+        No `finally` can run on SIGKILL or power loss, so the file survives and
+        the next process must be able to take it.
+        """
+        path = tmp_path / "scheduler.lock"
+        path.write_text("999999999")  # a PID that cannot be running
+
+        scheduler = self._scheduler(path)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+        results = asyncio.run(scheduler.run_forever())
+
+        assert len(results) == 1
+        assert path.exists() is False
+
+
+class TestLockOwnershipInvariants:
+    """Ownership, counted rather than inferred."""
+
+    def _scheduler(self, lock, *, iterations=1, runner=None):
+        config = SimpleNamespace(
+            can_schedule=True,
+            scheduler_interval_seconds=1,
+            scheduler_max_iterations=iterations,
+            default_museum="artic",
+            default_museum_limit=1,
+            can_publish=False,
+            pipeline_max_pages=1,
+        )
+        return Scheduler(
+            runner or _StubRunner(),
+            None,  # type: ignore[arg-type]
+            config,  # type: ignore[arg-type]
+            lock=lock,
+        )
+
+    @staticmethod
+    def _fast_run_once():
+        async def run_once(iteration: int = 1):
+            return ScheduledRunResult(iteration, "artic", 0, 0, 0, 0)
+
+        return run_once
+
+    def test_one_run_acquires_once_and_releases_once(self, tmp_path):
+        """The whole point of the change: a single acquire/release pair."""
+        lock = _CountingLock(tmp_path / "scheduler.lock")
+        scheduler = self._scheduler(lock)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+
+        asyncio.run(scheduler.run_forever())
+
+        assert lock.acquire_calls == 1
+        assert lock.release_calls == 1
+        assert lock.path.exists() is False
+
+    def test_an_extra_release_by_a_caller_changes_nothing(self, tmp_path):
+        """A second owner calling release() is idempotent, not destructive."""
+        lock = _CountingLock(tmp_path / "scheduler.lock")
+        scheduler = self._scheduler(lock)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+        asyncio.run(scheduler.run_forever())
+
+        scheduler.release()
+        scheduler.release()
+
+        assert lock.path.exists() is False
+
+    def test_disabled_gate_never_takes_the_lock(self, tmp_path):
+        """can_schedule is checked before acquire(); a regression would not."""
+        from pinterest_art_bot.pipeline.scheduler import ScheduleDisabledError
+
+        lock = _CountingLock(tmp_path / "scheduler.lock")
+        config = SimpleNamespace(
+            can_schedule=False,
+            scheduler_interval_seconds=1,
+            scheduler_max_iterations=1,
+            default_museum="artic",
+            default_museum_limit=1,
+            can_publish=False,
+            pipeline_max_pages=1,
+        )
+        scheduler = Scheduler(
+            _StubRunner(),
+            None,
+            config,
+            lock=lock,  # type: ignore[arg-type]
+        )
+
+        with pytest.raises(ScheduleDisabledError):
+            asyncio.run(scheduler.run_forever())
+
+        assert lock.acquire_calls == 0
+        assert lock.release_calls == 0
+        assert lock.path.exists() is False
+
+    def test_failed_acquisition_never_calls_release(self, tmp_path):
+        """Ownership rule: no release for a lock we never took.
+
+        `acquire()` sits outside the try/finally on purpose. This pins that
+        placement: a scheduler blocked by a live holder must not touch it.
+        """
+        path = tmp_path / "scheduler.lock"
+        holder = ProcessLock(path)
+        holder.acquire()
+        spy = _CountingLock(path)
+        scheduler = self._scheduler(spy)
+        scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
+
+        try:
+            with pytest.raises(LockUnavailableError):
+                asyncio.run(scheduler.run_forever())
+
+            assert spy.acquire_calls == 1
+            assert spy.release_calls == 0, "must not release a lock it never acquired"
+            # The live holder's lock is untouched and still names this process.
+            assert path.read_text().strip() == str(os.getpid())
+        finally:
+            holder.release()
+
+    def test_reconcile_failure_propagates_and_releases(self, tmp_path):
+        """`run_once` only guards `runner.run`, so reconcile can raise.
+
+        That exception must escape unchanged AND release the lock — it must not
+        be converted into anything that looks like a retryable outcome.
+        """
+        from pinterest_art_bot.pipeline.models import PipelineRunSummary
+
+        class _AmbiguousRunner:
+            pinterest_client = None
+
+            async def run(self, request):
+                return PipelineRunSummary(run_id="run_x", museum="artic", publish_ambiguous=1)
+
+        lock = _CountingLock(tmp_path / "scheduler.lock")
+        scheduler = self._scheduler(lock, runner=_AmbiguousRunner())
+
+        async def failing_reconcile() -> None:
+            raise RuntimeError("reconcile exploded")
+
+        scheduler._reconcile = failing_reconcile  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError, match="reconcile exploded"):
+            asyncio.run(scheduler.run_forever())
+
         assert lock.path.exists() is False

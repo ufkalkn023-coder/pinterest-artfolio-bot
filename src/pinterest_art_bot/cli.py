@@ -753,8 +753,10 @@ def run_schedule(app: Application, args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         print("Interrupted.")
         return EXIT_OK
-    finally:
-        scheduler.release()
+    # No `finally: scheduler.release()` here. run_forever() owns the lock
+    # lifecycle and releases it on every exit path, including the exceptions
+    # handled above and the KeyboardInterrupt path. Releasing here as well would
+    # make two owners of one lock.
 
     for result in results:
         print(

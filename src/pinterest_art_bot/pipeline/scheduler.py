@@ -62,7 +62,16 @@ class Scheduler:
         self._stop.set()
 
     async def run_forever(self) -> list[ScheduledRunResult]:
-        """Run until stopped, or until the configured iteration cap is reached."""
+        """Run until stopped, or until the configured iteration cap is reached.
+
+        Lock ownership: this coroutine acquires the single-instance lock and
+        releases it on every exit from here — iteration cap, stop request,
+        exception, or cancellation. Callers must not release it themselves.
+
+        The acquire call sits deliberately *outside* the try: if another
+        scheduler holds the lock, ``acquire()`` raises and we must not release a
+        lock this process never owned.
+        """
         if not self._settings.can_schedule:
             raise ScheduleDisabledError(
                 "Scheduled runs are disabled (PINTEREST_PRODUCTION_SCHEDULE_ENABLED=false)."
@@ -71,6 +80,17 @@ class Scheduler:
         # One scheduler at a time: a second loop would double API traffic.
         self._lock.acquire()
 
+        try:
+            return await self._run_loop()
+        finally:
+            # Covers the iteration cap, a stop request, an exception raised by an
+            # iteration, and asyncio.CancelledError. A hard crash (SIGKILL, power
+            # loss) still leaves the file behind, which is what stale-PID
+            # reclamation in ProcessLock.acquire() exists for.
+            self._lock.release()
+
+    async def _run_loop(self) -> list[ScheduledRunResult]:
+        """The scheduler body. Runs only while this instance holds the lock."""
         interval = self._settings.scheduler_interval_seconds
         max_iterations = self._settings.scheduler_max_iterations
         results: list[ScheduledRunResult] = []
@@ -103,7 +123,12 @@ class Scheduler:
         return results
 
     def release(self) -> None:
-        """Release the single-instance lock."""
+        """Release the single-instance lock.
+
+        Idempotent, and normally unnecessary: run_forever() owns the lock
+        lifecycle and releases it itself. This exists for a caller that manages
+        the lock directly, and as a safe no-op when nothing is held.
+        """
         self._lock.release()
 
     async def run_once(self, iteration: int = 1) -> ScheduledRunResult:
