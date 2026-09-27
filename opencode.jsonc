@@ -1,0 +1,143 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Repository-level guardrails for this project.
+  //
+  // Scope: OpenCode tooling only. The authoritative safety gates live in
+  // application code (Settings.can_publish, the rights evaluator, the AMBIGUOUS
+  // state machine). This file is defense in depth — it stops a careless command
+  // before it runs, it does not make an unsafe system safe.
+  //
+  // `AGENTS.md` holds the durable invariants; this file does not restate them.
+  //
+  // Bash rules are ordered: the LAST matching pattern wins, so the broad `"*"`
+  // entry comes first and specific patterns follow.
+
+  "permission": {
+    // ── Allow: non-destructive inspection ────────────────────────────────
+    "read": "allow",
+    "glob": "allow",
+    "grep": "allow",
+    "list": "allow",
+    "lsp": "allow",
+    "skill": "allow",
+    "webfetch": "allow",
+    "websearch": "allow",
+    "question": "allow",
+    "todowrite": "allow",
+    "task": "allow",
+    "external_directory": "ask",
+    "doom_loop": "ask",
+
+    // The main coding agent may edit repository files during an explicit
+    // implementation task. Read-only subagents deny `edit` in their own
+    // frontmatter, which overrides this.
+    "edit": "allow",
+
+    "bash": {
+      "*": "ask",
+
+      // Read-only git inspection.
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "git show*": "allow",
+      "git rev-parse*": "allow",
+      "git rev-list*": "allow",
+      "git blame*": "allow",
+      "git ls-files*": "allow",
+      "git ls-remote*": "allow",
+      "git branch --list*": "allow",
+      "git remote -v": "allow",
+      "git stash list*": "allow",
+
+      // Read-only filesystem inspection.
+      "ls*": "allow",
+      "cat *": "allow",
+      "head *": "allow",
+      "tail *": "allow",
+      "wc*": "allow",
+      "grep *": "allow",
+      "rg *": "allow",
+      "find *": "allow",
+      "tree*": "allow",
+      "pwd": "allow",
+      "which *": "allow",
+
+      // Repository quality gates (see AGENTS.md and the repo-verification skill).
+      // The repository uses a local .venv; the equivalent installed executables
+      // under .venv/bin/ are also allowed.
+      ".venv/bin/python -m pytest*": "allow",
+      ".venv/bin/pytest*": "allow",
+      "pytest*": "allow",
+      ".venv/bin/python -m ruff*": "allow",
+      ".venv/bin/ruff*": "allow",
+      "ruff*": "allow",
+      ".venv/bin/python -m mypy*": "allow",
+      ".venv/bin/mypy*": "allow",
+      "mypy*": "allow",
+
+      // ── Ask: history mutation ───────────────────────────────────────────
+      "git add*": "ask",
+      "git commit*": "ask",
+      "git branch -d*": "ask",
+      "git branch -D*": "ask",
+      "git branch -m*": "ask",
+      "git checkout*": "ask",
+      "git switch*": "ask",
+      "git merge*": "ask",
+      "git rebase*": "ask",
+      "git revert*": "ask",
+      "git cherry-pick*": "ask",
+      "git stash*": "ask",
+      "git tag*": "ask",
+      "gh pr create*": "ask",
+      "gh pr merge*": "ask",
+
+      // ── Deny: remote publication ────────────────────────────────────────
+      // Force push is covered: `git push --force` matches `git push*`.
+      "git push*": "deny",
+      "gh release create*": "deny",
+
+      // ── Deny: destructive local history ─────────────────────────────────
+      "git reset --hard*": "deny",
+      "git reset --merge*": "deny",
+      "git clean*": "deny",
+      "git reflog expire*": "deny",
+      "git filter-branch*": "deny",
+      "rm -rf *": "ask",
+      "rm -fr *": "ask",
+
+      // ── Deny: production Pinterest writes ──────────────────────────────
+      // The CLI's `--publish` flag is the write trigger. This is a deliberately
+      // BROAD match: it also denies a shell command that merely mentions the
+      // literal string `--publish`. That false positive is accepted on
+      // purpose — use the read/grep tools to inspect the flag instead.
+      //
+      // Note: `preflight`, `status`, and `reconcile` are read-only and remain
+      // usable; they simply fall through to the broad `"*": "ask"` rule.
+      "*--publish*": "deny",
+      "*PUBLISH_TO_PINTEREST=true*": "deny",
+      "*PINTEREST_AUTO_CREATE_BOARDS=true*": "deny",
+      "*PINTEREST_PRODUCTION_SCHEDULE_ENABLED=true*": "deny",
+      "*ingest --publish*": "deny",
+
+      // ── Deny: secret exposure ───────────────────────────────────────────
+      "*PINTEREST_ACCESS_TOKEN=*": "deny",
+      "*RIJKSMUSEUM_API_KEY=*": "deny",
+      "printenv*": "deny",
+      "env": "deny",
+      "env *": "ask",
+      "set": "ask",
+      "export*": "ask",
+      "cat .env*": "deny",
+      "cat *.env": "deny",
+      "head .env*": "deny",
+      "tail .env*": "deny",
+      "diff .env*": "deny",
+      "grep *.env*": "deny",
+      "*gh auth token*": "deny",
+      "*printenv*PINTEREST*": "deny"
+    }
+  }
+}
