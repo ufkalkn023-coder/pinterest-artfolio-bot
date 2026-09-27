@@ -31,14 +31,18 @@ class PinterestNotFoundError(PinterestError):
 
 
 class PinterestAmbiguousWriteError(PinterestError):
-    """A write was sent but we didn't receive a definitive response.
+    """A write may have been applied but its outcome cannot be proven.
 
-    The Pin MAY have been created. Do NOT retry blindly.
-    Must be reconciled.
+    Raised when the client cannot establish that a resource was NOT created:
+    a transport failure after the request was sent, a server-side error
+    response, or a success response whose body cannot be read back.
+
+    The Pin MAY exist. Do NOT retry blindly — a second POST would duplicate it.
+    The record must be reconciled against Pinterest instead.
     """
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message, status_code=status_code)
 
 
 class ProductionWriteDisabledError(PinterestError):

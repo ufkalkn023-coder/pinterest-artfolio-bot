@@ -14,8 +14,15 @@ from PIL import Image, ImageDraw
 
 from pinterest_art_bot.config.settings import Settings
 from pinterest_art_bot.domain.artwork import Artwork, ArtworkIdentity, ImageInfo
-from pinterest_art_bot.domain.publication import PublicationState
-from pinterest_art_bot.pinterest.client import SafePinterestClient, StubPinterestClient
+from pinterest_art_bot.domain.publication import (
+    RETRYABLE_PUBLICATION_STATES,
+    PublicationState,
+)
+from pinterest_art_bot.pinterest.client import (
+    HttpPinterestClient,
+    SafePinterestClient,
+    StubPinterestClient,
+)
 from pinterest_art_bot.pinterest.errors import (
     PinterestAmbiguousWriteError,
     PinterestError,
@@ -1261,3 +1268,255 @@ class TestHousekeeping:
         )
         assert summary.errors == 0
         assert summary.ready_dry_run_plans == 1
+
+
+def http_publish_runner(
+    settings: Settings,
+    handler,
+    repo: InMemoryStateRepository,
+) -> tuple[PipelineRunner, dict[str, int]]:
+    """Runner wired to the real HTTP client over a mock transport.
+
+    Counting POSTs here proves the single-shot invariant end to end: the request
+    travels through the real client, the real publication service, and the real
+    state repository, so a retry would be visible.
+    """
+    calls = {"post": 0, "get": 0}
+
+    def counting(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            calls["post"] += 1
+        else:
+            calls["get"] += 1
+        return handler(request)
+
+    http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(counting), base_url="https://api.pinterest.com/v5"
+    )
+    client = HttpPinterestClient(settings, client=http_client)
+    runner = PipelineRunner(
+        providers={"artic": FakeMuseumProvider([monet()])},
+        state_repo=repo,
+        pinterest_client=SafePinterestClient(client, settings),
+        settings=settings,
+    )
+    return runner, calls
+
+
+def always(status: int, body: dict | None = None):
+    """Transport where reads succeed and every write fails with ``status``.
+
+    Reads must keep working: a broken board listing would stop the run before it
+    ever reaches the write, which would test nothing about write safety.
+    """
+    payload = body if body is not None else {"message": "server error"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(status, json=payload)
+        if "/pins" in request.url.path:
+            return httpx.Response(200, json={"items": []})
+        return httpx.Response(
+            200,
+            json={"items": [{"id": "1", "name": "Impressionism"}]},
+        )
+
+    return handler
+
+
+class TestServerErrorWritesAreAmbiguousEndToEnd:
+    """A 5xx after POST /pins must park the record in AMBIGUOUS, not FAILED.
+
+    These are the duplicate-publication regressions: if any of them ended up
+    FAILED, the retry command would send a second POST and create a second Pin.
+    """
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    async def test_5xx_publish_is_ambiguous_never_failed(self, status):
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        stub = StubPinterestClient()
+        await stub.create_board(CreateBoardRequest(name="Impressionism"))
+        runner, calls = http_publish_runner(settings, always(status), repo)
+
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert calls["post"] == 1, f"HTTP {status} must not be retried"
+        assert summary.publish_ambiguous == 1
+        assert summary.publish_failed == 0
+        assert summary.published == 0
+
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.AMBIGUOUS
+        assert record.state != PublicationState.FAILED
+        assert record.retry_count == 0, "an ambiguous write must not become retryable"
+        assert str(status) in (record.error_message or "")
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    async def test_5xx_releases_the_reservation(self, status):
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        runner, _ = http_publish_runner(settings, always(status), repo)
+
+        await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        # The reservation must be released, yet the record must stay unpublishable.
+        assert await repo.reserve_artwork("artic:101", "other_run") is False
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.AMBIGUOUS
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    async def test_a_second_run_never_resends_the_write(self, status):
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        runner, calls = http_publish_runner(settings, always(status), repo)
+        request = DiscoveryRequest(museum="artic", limit=1, publish=True)
+
+        await runner.run(request, http_client=image_client())
+        second = await runner.run(request, http_client=image_client())
+
+        assert calls["post"] == 1, "recovery must never re-POST an ambiguous write"
+        assert second.published == 0
+        assert second.publish_failed == 0
+
+    async def test_transport_failure_end_to_end_is_ambiguous(self):
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        calls = {"n": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                calls["n"] += 1
+                raise httpx.ReadTimeout("connection reset after send", request=request)
+            return httpx.Response(200, json={"items": [{"id": "1", "name": "Impressionism"}]})
+
+        runner, _ = http_publish_runner(settings, handler, repo)
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert calls["n"] == 1
+        assert summary.publish_ambiguous == 1
+        assert summary.publish_failed == 0
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.AMBIGUOUS
+        assert record.retry_count == 0
+
+    async def test_rejected_4xx_still_fails_definitively(self):
+        """A request Pinterest positively refused must remain retryable."""
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        stub = StubPinterestClient()
+        await stub.create_board(CreateBoardRequest(name="Impressionism"))
+        runner, calls = http_publish_runner(settings, always(400, {"message": "bad media"}), repo)
+
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert calls["post"] == 1
+        assert summary.publish_failed == 1
+        assert summary.publish_ambiguous == 0
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.FAILED
+        assert record.retry_count == 1
+
+    async def test_successful_create_still_publishes(self):
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        stub = StubPinterestClient()
+        await stub.create_board(CreateBoardRequest(name="Impressionism"))
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(
+                    201,
+                    json={
+                        "id": "555",
+                        "board_id": "1",
+                        "title": "Water Lilies at Sunset",
+                        "url": "https://www.pinterest.com/pin/555/",
+                    },
+                )
+            return httpx.Response(200, json={"items": [{"id": "1", "name": "Impressionism"}]})
+
+        runner, calls = http_publish_runner(settings, handler, repo)
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert calls["post"] == 1
+        assert summary.published == 1
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.PUBLISHED
+        assert record.pin_id == "555"
+
+
+class TestAmbiguousCanNeverBeRetried:
+    """Reconciliation is the only sanctioned exit from AMBIGUOUS."""
+
+    async def test_ambiguous_record_is_not_in_the_retryable_set(self):
+        assert PublicationState.AMBIGUOUS not in RETRYABLE_PUBLICATION_STATES
+        assert PublicationState.PUBLISHED not in RETRYABLE_PUBLICATION_STATES
+
+    @pytest.mark.parametrize("status", [500, 502, 503, 504])
+    async def test_retry_command_ignores_ambiguous_records(self, status):
+        """The CLI retry path must never pick up an ambiguous write."""
+        from pinterest_art_bot.cli import _retryable_records
+
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        runner, _ = http_publish_runner(settings, always(status), repo)
+        await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.AMBIGUOUS
+
+        class FakeApp:
+            pass
+
+        app = FakeApp()
+        app.state_repo = repo
+        assert await _retryable_records(app, limit=10, state="all") == []
+
+    async def test_runner_refuses_to_republish_an_ambiguous_record(self):
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        stub = StubPinterestClient()
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+
+        await stub.create_board(CreateBoardRequest(name="Impressionism"))
+        stub.set_ambiguous_mode(True)
+        runner = build_runner(settings, [monet()], stub, repo)
+        request = DiscoveryRequest(museum="artic", limit=1, publish=True)
+        await runner.run(request, http_client=image_client())
+
+        stub.set_ambiguous_mode(False)
+        second = await runner.run(request, http_client=image_client())
+
+        assert second.published == 0
+        assert len(stub._pins) == 0, "no Pin may exist after an ambiguous write"

@@ -337,3 +337,118 @@ def test_movement_enum_values_are_stable():
     for movement in ArtMovement:
         assert movement.value == movement.value.lower()
         assert movement.value.replace(" ", "_") == movement.value
+
+
+class TestWriteOutcomeIsNeverGuessed:
+    """INVARIANT 4: a POST is only 'failed' when the server refused it.
+
+    For every status the transport can answer with, the client must agree that
+    either the write provably did nothing, or the outcome is ambiguous. No
+    status may be silently downgraded to a retryable failure.
+    """
+
+    SERVER_ERROR_STATUSES = st.integers(min_value=500, max_value=599)
+    CLIENT_REJECTION_STATUSES = st.sampled_from([400, 401, 403, 404, 409, 422, 429])
+    SUCCESS_STATUSES = st.sampled_from([200, 201])
+
+    @SAFE
+    @given(status=SERVER_ERROR_STATUSES)
+    def test_server_error_is_always_ambiguous(self, status):
+        import asyncio
+
+        import httpx
+
+        from pinterest_art_bot.config.settings import Settings
+        from pinterest_art_bot.pinterest.client import HttpPinterestClient
+        from pinterest_art_bot.pinterest.errors import PinterestAmbiguousWriteError
+        from pinterest_art_bot.pinterest.models import CreatePinRequest
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"message": "server error"})
+
+        transport = httpx.MockTransport(handler)
+        http_client = httpx.AsyncClient(
+            transport=transport, base_url="https://api.pinterest.com/v5"
+        )
+        client = HttpPinterestClient(
+            Settings(  # type: ignore[call-arg]
+                _env_file=None,
+                publish_to_pinterest=True,
+                pinterest_access_token="token",
+            ),
+            client=http_client,
+        )
+
+        with pytest.raises(PinterestAmbiguousWriteError) as exc:
+            asyncio.run(
+                client.create_pin(CreatePinRequest(board_id="5", title="T", description="D"))
+            )
+        # The status is preserved for the operator and for reconciliation logs.
+        assert exc.value.status_code == status
+
+    @SAFE
+    @given(status=CLIENT_REJECTION_STATUSES)
+    def test_client_rejection_is_never_ambiguous(self, status):
+        """A status that proves nothing was created must stay retryable."""
+        import asyncio
+
+        import httpx
+
+        from pinterest_art_bot.config.settings import Settings
+        from pinterest_art_bot.pinterest.client import HttpPinterestClient
+        from pinterest_art_bot.pinterest.errors import PinterestAmbiguousWriteError
+        from pinterest_art_bot.pinterest.models import CreatePinRequest
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"message": "rejected"})
+
+        transport = httpx.MockTransport(handler)
+        http_client = httpx.AsyncClient(
+            transport=transport, base_url="https://api.pinterest.com/v5"
+        )
+        client = HttpPinterestClient(
+            Settings(  # type: ignore[call-arg]
+                _env_file=None,
+                publish_to_pinterest=True,
+                pinterest_access_token="token",
+            ),
+            client=http_client,
+        )
+
+        with pytest.raises(Exception) as exc:
+            asyncio.run(
+                client.create_pin(CreatePinRequest(board_id="5", title="T", description="D"))
+            )
+        assert not isinstance(exc.value, PinterestAmbiguousWriteError)
+
+    @SAFE
+    @given(status=SUCCESS_STATUSES)
+    def test_documented_success_statuses_still_succeed(self, status):
+        import asyncio
+
+        import httpx
+
+        from pinterest_art_bot.config.settings import Settings
+        from pinterest_art_bot.pinterest.client import HttpPinterestClient
+        from pinterest_art_bot.pinterest.models import CreatePinRequest
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, json={"id": "555", "board_id": "5"})
+
+        transport = httpx.MockTransport(handler)
+        http_client = httpx.AsyncClient(
+            transport=transport, base_url="https://api.pinterest.com/v5"
+        )
+        client = HttpPinterestClient(
+            Settings(  # type: ignore[call-arg]
+                _env_file=None,
+                publish_to_pinterest=True,
+                pinterest_access_token="token",
+            ),
+            client=http_client,
+        )
+
+        pin = asyncio.run(
+            client.create_pin(CreatePinRequest(board_id="5", title="T", description="D"))
+        )
+        assert pin.id == "555"

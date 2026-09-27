@@ -189,10 +189,18 @@ class HttpPinterestClient:
         A transport failure here is AMBIGUOUS: the board may exist on Pinterest
         even though we never saw the response.
         """
-        payload = await self._post_json("/boards", json_body=request.model_dump(exclude_none=True))
+        payload, status = await self._post_json(
+            "/boards", json_body=request.model_dump(exclude_none=True)
+        )
         board = _parse_boards({"items": [payload]})
         if not board:
-            raise PinterestError("Pinterest returned an empty board payload.")
+            # The server accepted the write but gave back nothing usable: the
+            # board may exist under an id we cannot see.
+            self._raise_ambiguous(
+                "/boards",
+                status=status,
+                reason="the server reported success but returned an empty board payload",
+            )
         created = board[0]
         logger.info("pinterest_board_created", board_id=created.id, name=created.name)
         return created
@@ -203,10 +211,16 @@ class HttpPinterestClient:
         A transport failure here is AMBIGUOUS and must be reconciled, never retried.
         """
         body = request.model_dump(exclude_none=True)
-        payload = await self._post_json("/pins", json_body=body)
+        payload, status = await self._post_json("/pins", json_body=body)
         pins = _parse_pins({"items": [payload]})
         if not pins:
-            raise PinterestError("Pinterest returned an empty pin payload.")
+            # A 2xx with no readable Pin means the Pin was created but we cannot
+            # see its id. Retrying would duplicate it, so this is ambiguous.
+            self._raise_ambiguous(
+                "/pins",
+                status=status,
+                reason="the server reported success but returned an empty pin payload",
+            )
         created = pins[0]
         logger.info(
             "pinterest_pin_created",
@@ -251,25 +265,64 @@ class HttpPinterestClient:
 
             self._raise_for_status(response, path)
 
-    async def _post_json(self, path: str, *, json_body: dict[str, Any]) -> dict[str, Any]:
-        """POST exactly once. Transport failures become ambiguous writes."""
+    async def _post_json(
+        self, path: str, *, json_body: dict[str, Any]
+    ) -> tuple[dict[str, Any], int]:
+        """POST exactly once. Any unprovable outcome becomes an ambiguous write.
+
+        INVARIANT: never retry. A write is only reported as a failure when the
+        server positively rejected it before creating anything. Anything else —
+        a transport error, a 5xx, or a success we cannot read back — is
+        ambiguous, because the server may already have created the resource.
+        """
         await self._acquire_budget()
         try:
             response = await self._client.post(path, json=json_body, headers=self._headers)
         except httpx.HTTPError as e:
-            # INVARIANT: never retry. The server may have created the resource.
-            logger.error("pinterest_write_ambiguous", path=path, error=str(e))
-            raise PinterestAmbiguousWriteError(
-                f"Pinterest POST {path} was sent but no definitive response was received: {e}. "
-                "The write must be reconciled before any retry."
-            ) from e
+            # The request was sent; we simply never saw the outcome.
+            logger.error("pinterest_write_ambiguous", path=path, reason="transport", error=str(e))
+            self._raise_ambiguous(path, reason=f"no response after the request was sent ({e})")
 
         if response.status_code in (200, 201):
-            return _as_json_object(response, path)
+            try:
+                return _as_json_object(response, path), response.status_code
+            except PinterestError as e:
+                # The server said it created the resource, but we cannot read it
+                # back. It exists; we just cannot prove which id it got.
+                logger.error(
+                    "pinterest_write_ambiguous",
+                    path=path,
+                    reason="unreadable_success_body",
+                    status=response.status_code,
+                )
+                self._raise_ambiguous(
+                    path,
+                    status=response.status_code,
+                    reason=(
+                        f"the server reported success but the response could not be read ({e})"
+                    ),
+                )
 
         if response.status_code == 429:
             # Rate limited before processing: definitively NOT created, safe to surface.
             self._raise_rate_limit(response, path)
+
+        if response.status_code >= 500:
+            # A 5xx is the server failing, not rejecting. The write may already
+            # be committed, so it can never be treated as a definitive failure.
+            logger.error(
+                "pinterest_write_ambiguous",
+                path=path,
+                reason="server_error",
+                status=response.status_code,
+            )
+            self._raise_ambiguous(
+                path,
+                status=response.status_code,
+                reason=(
+                    f"the server returned an error instead of a result ({_safe_detail(response)})"
+                ),
+            )
 
         self._raise_for_status(response, path)
 
@@ -291,6 +344,28 @@ class HttpPinterestClient:
         raise PinterestRateLimitError(
             f"Pinterest rate limit hit for {path}.",
             retry_after=_retry_after_seconds(response),
+        )
+
+    def _raise_ambiguous(
+        self,
+        path: str,
+        *,
+        status: int | None = None,
+        reason: str,
+    ) -> NoReturn:
+        """Report an outcome we cannot prove either way.
+
+        The message carries only what an operator needs to reconcile: the
+        endpoint, the status when known, why it is ambiguous, and the fact that
+        a retry would risk a duplicate. Credentials and request bodies are never
+        included.
+        """
+        status_text = f"HTTP {status}" if status is not None else "no response"
+        raise PinterestAmbiguousWriteError(
+            f"Ambiguous Pinterest write: POST {path} returned {status_text} — {reason}. "
+            "The Pin may have been created, so this write must not be retried: "
+            "it must be reconciled against Pinterest first.",
+            status_code=status,
         )
 
     def _raise_for_status(self, response: httpx.Response, path: str) -> NoReturn:
