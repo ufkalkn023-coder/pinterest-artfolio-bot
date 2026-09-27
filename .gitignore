@@ -45,6 +45,9 @@ Thumbs.db
 *.sqlite3
 data/state/
 
+# Scheduler single-instance lock (runtime PID file, see pipeline/lock.py)
+data/scheduler.lock
+
 # Media downloads (local cache)
 data/media/
 
