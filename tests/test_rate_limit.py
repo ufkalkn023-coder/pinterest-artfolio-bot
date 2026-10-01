@@ -156,7 +156,7 @@ class TestClientIntegration:
 
         def handler(request: httpx.Request) -> httpx.Response:
             sent.append(request.url.path)
-            return httpx.Response(200, json={"items": []})
+            return httpx.Response(200, json={"items": [], "bookmark": None})
 
         settings = Settings(  # type: ignore[call-arg]
             _env_file=None, publish_to_pinterest=True, pinterest_access_token="tok"
@@ -186,7 +186,9 @@ class TestClientIntegration:
             pinterest_access_token="tok",
             pinterest_calls_per_hour=7,
         )
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"items": []}))
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"items": [], "bookmark": None})
+        )
         http_client = httpx.AsyncClient(transport=transport, base_url="https://api.test/v5")
         client = HttpPinterestClient(settings, client=http_client)
 
@@ -205,7 +207,9 @@ class TestClientIntegration:
             pinterest_access_token="tok",
             pinterest_calls_per_hour=0,
         )
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"items": []}))
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"items": [], "bookmark": None})
+        )
         http_client = httpx.AsyncClient(transport=transport, base_url="https://api.test/v5")
         client = HttpPinterestClient(settings, client=http_client)
         assert client._limiter is None

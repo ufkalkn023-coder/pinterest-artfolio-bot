@@ -21,12 +21,14 @@ from typing import Any, NoReturn, Protocol, runtime_checkable
 
 import httpx
 import structlog
+from pydantic import ValidationError
 
 from pinterest_art_bot.config.settings import Settings, build_settings
 from pinterest_art_bot.pinterest.errors import (
     PinterestAmbiguousWriteError,
     PinterestAuthError,
     PinterestError,
+    PinterestIncompleteScanError,
     PinterestNotFoundError,
     PinterestRateLimitError,
     ProductionWriteDisabledError,
@@ -54,7 +56,9 @@ RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 class PinterestClient(Protocol):
     """Protocol for Pinterest API interactions."""
 
-    async def list_boards(self) -> list[PinterestBoard]:
+    async def list_boards(
+        self, *, max_pages: int = DEFAULT_MAX_BOARD_PAGES
+    ) -> list[PinterestBoard]:
         """List all boards for the authenticated user."""
         ...
 
@@ -123,21 +127,34 @@ class HttpPinterestClient:
         )
 
     # ── Reads (idempotent, retried) ──────────────────────────────────
-    async def list_boards(self) -> list[PinterestBoard]:
-        """List every board, following Pinterest's bookmark pagination."""
+    async def list_boards(
+        self, *, max_pages: int = DEFAULT_MAX_BOARD_PAGES
+    ) -> list[PinterestBoard]:
+        """List boards within a page budget; incomplete lists fail closed."""
+        if max_pages < 1:
+            raise ValueError("max_pages must be positive")
         boards: list[PinterestBoard] = []
         bookmark: str | None = None
         page_size = min(MAX_BOARD_PAGE_SIZE, DEFAULT_BOARD_PAGE_SIZE)
 
-        while True:
+        seen_bookmarks: set[str] = set()
+        for page in range(max_pages):
             params: dict[str, str] = {"page_size": str(page_size)}
             if bookmark:
                 params["bookmark"] = bookmark
             payload = await self._get_json("/boards", params=params)
             boards.extend(_parse_boards(payload))
-            bookmark = payload.get("bookmark")
-            if not bookmark:
+            bookmark = _parse_bookmark(payload, "/boards")
+            if bookmark is None:
                 break
+            if bookmark in seen_bookmarks or page + 1 == max_pages:
+                raise PinterestIncompleteScanError(
+                    f"Board listing is incomplete after {page + 1} pages; "
+                    "a continuation bookmark remains. No missing boards can be inferred.",
+                    pages_scanned=page + 1,
+                    bookmark=bookmark,
+                )
+            seen_bookmarks.add(bookmark)
 
         logger.info("pinterest_boards_listed", count=len(boards))
         return boards
@@ -157,19 +174,47 @@ class HttpPinterestClient:
         pins: list[PinterestPin] = []
         bookmark: str | None = None
         pages = 0
+        malformed = False
+        seen_bookmarks: set[str] = set()
+        if max_pages < 1:
+            raise ValueError("max_pages must be positive")
 
-        while pages < max(1, max_pages):
+        while pages < max_pages:
             params: dict[str, str] = {"page_size": str(DEFAULT_BOARD_PAGE_SIZE)}
             if bookmark:
                 params["bookmark"] = bookmark
             payload = await self._get_json(f"/boards/{board_id}/pins", params=params)
-            pins.extend(_parse_pins(payload))
-            bookmark = payload.get("bookmark")
+            items = payload.get("items")
+            if not isinstance(items, list):
+                malformed = True
+            else:
+                for item in items:
+                    try:
+                        pins.extend(_parse_pins({"items": [item]}))
+                    except PinterestError:
+                        malformed = True
+            try:
+                bookmark = _parse_bookmark(payload, f"/boards/{board_id}/pins")
+            except PinterestError:
+                malformed = True
+                bookmark = None
             pages += 1
-            if not bookmark:
+            if bookmark is None:
                 break
             if limit is not None and len(pins) >= limit:
                 break
+            if bookmark in seen_bookmarks:
+                break
+            seen_bookmarks.add(bookmark)
+
+        if malformed or (bookmark is not None and limit is None):
+            raise PinterestIncompleteScanError(
+                f"Pin scan on board {board_id} is incomplete after {pages} pages "
+                "(continuation bookmark or malformed items). Absence cannot be established.",
+                partial_pins=pins,
+                pages_scanned=pages,
+                bookmark=bookmark,
+            )
 
         return pins[:limit] if limit is not None else pins
 
@@ -180,7 +225,9 @@ class HttpPinterestClient:
         except PinterestNotFoundError:
             return None
         parsed = _parse_pins({"items": [payload]})
-        return parsed[0] if parsed else None
+        if not parsed or parsed[0].id != pin_id:
+            raise PinterestError(f"Pinterest GET /pins/{pin_id} returned no matching Pin.")
+        return parsed[0]
 
     # ── Writes (single-shot, never auto-retried) ────────────────────
     async def create_board(self, request: CreateBoardRequest) -> PinterestBoard:
@@ -192,14 +239,11 @@ class HttpPinterestClient:
         payload, status = await self._post_json(
             "/boards", json_body=request.model_dump(exclude_none=True)
         )
-        board = _parse_boards({"items": [payload]})
-        if not board:
-            # The server accepted the write but gave back nothing usable: the
-            # board may exist under an id we cannot see.
+        try:
+            board = _parse_boards({"items": [payload]})
+        except PinterestError:
             self._raise_ambiguous(
-                "/boards",
-                status=status,
-                reason="the server reported success but returned an empty board payload",
+                "/boards", status=status, reason="the successful board payload was malformed"
             )
         created = board[0]
         logger.info("pinterest_board_created", board_id=created.id, name=created.name)
@@ -210,16 +254,23 @@ class HttpPinterestClient:
 
         A transport failure here is AMBIGUOUS and must be reconciled, never retried.
         """
-        body = request.model_dump(exclude_none=True)
+        body = request.model_dump(exclude_none=True, exclude={"media_source_url", "media_base64"})
+        if request.media_base64 is not None:
+            body["media_source"] = {
+                "source_type": "image_base64",
+                "content_type": "image/jpeg",
+                "data": request.media_base64,
+            }
+        elif request.media_source_url is not None:
+            body["media_source"] = {"source_type": "image_url", "url": request.media_source_url}
         payload, status = await self._post_json("/pins", json_body=body)
-        pins = _parse_pins({"items": [payload]})
-        if not pins:
-            # A 2xx with no readable Pin means the Pin was created but we cannot
-            # see its id. Retrying would duplicate it, so this is ambiguous.
+        try:
+            pins = _parse_pins({"items": [payload]})
+        except PinterestError:
             self._raise_ambiguous(
                 "/pins",
                 status=status,
-                reason="the server reported success but returned an empty pin payload",
+                reason="the server returned an empty pin payload or malformed Pin model",
             )
         created = pins[0]
         logger.info(
@@ -277,7 +328,9 @@ class HttpPinterestClient:
         """
         await self._acquire_budget()
         try:
-            response = await self._client.post(path, json=json_body, headers=self._headers)
+            response = await self._client.post(
+                path, json=json_body, headers=self._headers, follow_redirects=False
+            )
         except httpx.HTTPError as e:
             # The request was sent; we simply never saw the outcome.
             logger.error("pinterest_write_ambiguous", path=path, reason="transport", error=str(e))
@@ -307,13 +360,13 @@ class HttpPinterestClient:
             # Rate limited before processing: definitively NOT created, safe to surface.
             self._raise_rate_limit(response, path)
 
-        if response.status_code >= 500:
-            # A 5xx is the server failing, not rejecting. The write may already
-            # be committed, so it can never be treated as a definitive failure.
+        if response.status_code >= 500 or 200 <= response.status_code < 400:
+            # Server errors, unexpected success codes, and redirects do not
+            # prove rejection. A committed write must never be sent again.
             logger.error(
                 "pinterest_write_ambiguous",
                 path=path,
-                reason="server_error",
+                reason="unprovable_response",
                 status=response.status_code,
             )
             self._raise_ambiguous(
@@ -402,7 +455,9 @@ class StubPinterestClient:
         self._should_fail = False
         self._should_ambiguous = False
 
-    async def list_boards(self) -> list[PinterestBoard]:
+    async def list_boards(
+        self, *, max_pages: int = DEFAULT_MAX_BOARD_PAGES
+    ) -> list[PinterestBoard]:
         logger.debug("stub_pinterest_list_boards", count=len(self._boards))
         return list(self._boards)
 
@@ -414,6 +469,13 @@ class StubPinterestClient:
         max_pages: int = 10,
     ) -> list[PinterestPin]:
         pins = [pin for pin in self._pins if pin.board_id == board_id]
+        if limit is None and len(pins) > max_pages * DEFAULT_BOARD_PAGE_SIZE:
+            raise PinterestIncompleteScanError(
+                "Stub board scan exceeded its page budget.",
+                partial_pins=pins[: max_pages * DEFAULT_BOARD_PAGE_SIZE],
+                pages_scanned=max_pages,
+                bookmark="more",
+            )
         return pins[:limit] if limit is not None else pins
 
     async def create_board(self, request: CreateBoardRequest) -> PinterestBoard:
@@ -490,8 +552,10 @@ class SafePinterestClient:
     def inner(self) -> PinterestClient:
         return self._inner
 
-    async def list_boards(self) -> list[PinterestBoard]:
-        return await self._inner.list_boards()
+    async def list_boards(
+        self, *, max_pages: int = DEFAULT_MAX_BOARD_PAGES
+    ) -> list[PinterestBoard]:
+        return await self._inner.list_boards(max_pages=max_pages)
 
     async def list_board_pins(
         self,
@@ -536,28 +600,48 @@ def _as_json_object(response: httpx.Response, path: str) -> dict[str, Any]:
     return payload
 
 
+def _parse_bookmark(payload: dict[str, Any], path: str) -> str | None:
+    if "bookmark" not in payload:
+        raise PinterestError(
+            f"Pinterest {path} omitted its pagination bookmark; exhaustion cannot be established."
+        )
+    bookmark = payload.get("bookmark")
+    if bookmark is not None and (not isinstance(bookmark, str) or not bookmark):
+        raise PinterestError(f"Pinterest {path} returned a malformed bookmark.")
+    return bookmark
+
+
 def _parse_boards(payload: dict[str, Any]) -> list[PinterestBoard]:
     """Extract board objects from a Pinterest list response."""
     items = payload.get("items")
     if not isinstance(items, list):
-        return []
+        raise PinterestError("Pinterest returned a malformed board listing.")
     boards: list[PinterestBoard] = []
     for item in items:
         if not isinstance(item, dict):
-            continue
+            raise PinterestError("Pinterest returned a malformed board item.")
         board_id = item.get("id")
         name = item.get("name")
-        if not board_id or not name:
-            continue
-        boards.append(
-            PinterestBoard(
-                id=str(board_id),
-                name=str(name),
-                description=item.get("description"),
-                privacy=str(item.get("privacy", "PUBLIC")),
-                pin_count=item.get("pin_count"),
+        if (
+            not board_id
+            or not isinstance(board_id, str | int)
+            or isinstance(board_id, bool)
+            or not isinstance(name, str)
+            or not name
+        ):
+            raise PinterestError("Pinterest returned a board without an ID or name.")
+        try:
+            boards.append(
+                PinterestBoard(
+                    id=str(board_id),
+                    name=name,
+                    description=item.get("description"),
+                    privacy=str(item.get("privacy", "PUBLIC")),
+                    pin_count=item.get("pin_count"),
+                )
             )
-        )
+        except ValidationError as error:
+            raise PinterestError("Pinterest returned a malformed board model.") from error
     return boards
 
 
@@ -567,29 +651,32 @@ def _parse_pins(payload: dict[str, Any]) -> list[PinterestPin]:
     if items is None:
         items = [payload] if payload.get("id") else []
     if not isinstance(items, list):
-        return []
+        raise PinterestError("Pinterest returned a malformed Pin listing.")
     pins: list[PinterestPin] = []
     for item in items:
         if not isinstance(item, dict):
-            continue
+            raise PinterestError("Pinterest returned a malformed Pin item.")
         pin_id = item.get("id")
-        if not pin_id:
-            continue
+        if not pin_id or not isinstance(pin_id, str | int) or isinstance(pin_id, bool):
+            raise PinterestError("Pinterest returned a Pin without an ID.")
         board = item.get("board")
         board_id = item.get("board_id") or (board.get("id") if isinstance(board, dict) else None)
-        pins.append(
-            PinterestPin(
-                id=str(pin_id),
-                board_id=str(board_id) if board_id else "",
-                title=item.get("title"),
-                description=item.get("description") or item.get("note"),
-                link=item.get("link"),
-                media_url=item.get("media_url"),
-                alt_text=item.get("alt_text"),
-                created_at=item.get("created_at"),
-                url=item.get("url"),
+        try:
+            pins.append(
+                PinterestPin(
+                    id=str(pin_id),
+                    board_id=str(board_id) if board_id else "",
+                    title=item.get("title"),
+                    description=item.get("description") or item.get("note"),
+                    link=item.get("link"),
+                    media_url=item.get("media_url"),
+                    alt_text=item.get("alt_text"),
+                    created_at=item.get("created_at"),
+                    url=item.get("url"),
+                )
             )
-        )
+        except ValidationError as error:
+            raise PinterestError("Pinterest returned a malformed Pin model.") from error
     return pins
 
 

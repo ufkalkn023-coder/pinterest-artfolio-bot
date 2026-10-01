@@ -224,8 +224,9 @@ class TestSchedulerLockIntegration:
         second = Scheduler(
             app.runner, app.state_repo, app.settings, lock=ProcessLock(tmp_path / "a.lock")
         )
+        # Bounded: a regression to a BLOCKING flock would otherwise hang here.
         with pytest.raises(LockUnavailableError):
-            await second.run_forever()
+            await asyncio.wait_for(second.run_forever(), timeout=10)
 
         first.release()
         app.close()
@@ -326,3 +327,9 @@ class TestNewSettings:
         assert "retention" in payload
         assert payload["reconcile"]["max_records"] == 20
         assert payload["retention"]["runs_seconds"] == 2592000
+
+
+@pytest.mark.parametrize("status", ["unknown", "restricted", "copyrighted", "attribution_required"])
+def test_deny_rights_status_cannot_be_configured_for_automatic_publication(status):
+    with pytest.raises(ValueError, match="permissive rights"):
+        Settings(_env_file=None, rights_auto_publishable_statuses=[status])

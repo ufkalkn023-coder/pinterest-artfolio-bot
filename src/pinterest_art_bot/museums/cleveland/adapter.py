@@ -173,9 +173,9 @@ class ClevelandMuseumProvider(MuseumProvider):
             or f"{CLEVELAND_ARTWORK_URL}/{artwork_id}",
             primary_image=primary_image,
             thumbnail_url=thumbnail_url,
-            public_domain=True if is_cc0 else public_domain,
+            public_domain=public_domain,
             open_access=is_cc0 or public_domain is True,
-            rights_text="Public domain (CC0)" if is_cc0 else None,
+            license=share_license,
             credit_line=_first_text(data.get("creditline")) or _first_text(data.get("credit_line")),
             metadata_raw=data,
         )

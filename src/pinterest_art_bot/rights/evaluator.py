@@ -38,6 +38,26 @@ _LICENSE_PATTERNS: list[tuple[str, RightsStatus]] = [
     (r"publicdomain", RightsStatus.PUBLIC_DOMAIN),
 ]
 
+_NO_KNOWN_COPYRIGHT = re.compile(r"\bno\s+known\s+copyright\b", re.IGNORECASE)
+
+
+def _restriction(text: str) -> RightsStatus | None:
+    """An uncertain copyright statement is not a copyright claim."""
+    normalized = _NO_KNOWN_COPYRIGHT.sub("", text.lower())
+    if "copyright" in normalized or "all rights reserved" in normalized:
+        return RightsStatus.COPYRIGHTED
+    if any(
+        term in normalized
+        for term in (
+            "restricted",
+            "permission required",
+            "not in the public domain",
+            "not public domain",
+        )
+    ):
+        return RightsStatus.RESTRICTED
+    return None
+
 
 class RightsEvaluator:
     """Evaluates whether an artwork is eligible for republication.
@@ -60,7 +80,7 @@ class RightsEvaluator:
     ) -> None:
         self.enforce_strict = enforce_strict
         self._auto_publishable = (
-            frozenset(auto_publishable)
+            frozenset(auto_publishable) & PUBLISHABLE_STATUSES
             if auto_publishable is not None
             else AUTO_PUBLISHABLE_STATUSES
         )
@@ -142,7 +162,15 @@ class RightsEvaluator:
             best_status = _best_of(best_status, rights_status, self._auto_publishable)
 
         # ── Determine publishability ────────────────────────────────
-        is_publishable = best_status in self._auto_publishable
+        # No-known-copyright is uncertainty, even alongside a positive flag.
+        # Preserve actual restrictions as the stronger denial evidence.
+        if best_status not in RESTRICTIVE_STATUSES and any(
+            _NO_KNOWN_COPYRIGHT.search(e.raw_value or "") for e in evidence
+        ):
+            best_status = RightsStatus.UNKNOWN
+        is_publishable = (
+            best_status in self._auto_publishable and best_status in PUBLISHABLE_STATUSES
+        )
         requires_attribution = best_status in ATTRIBUTION_REQUIRED_STATUSES
         # Permissive rights, but outside the auto-publish policy.
         requires_review = (not is_publishable) and best_status in PUBLISHABLE_STATUSES
@@ -188,16 +216,26 @@ class RightsEvaluator:
     def _interpret_license(self, license_str: str) -> RightsStatus:
         """Interpret a license string or URL."""
         normalized = license_str.lower().strip()
+        restriction = _restriction(normalized)
+        if restriction is not None:
+            return restriction
+        if _NO_KNOWN_COPYRIGHT.search(normalized):
+            return RightsStatus.UNKNOWN
+        if normalized in {"cc0", "creative commons zero"}:
+            return RightsStatus.CC0
         for pattern, status in _LICENSE_PATTERNS:
             if re.search(pattern, normalized):
                 return status
-        if "copyright" in normalized or "all rights reserved" in normalized:
-            return RightsStatus.COPYRIGHTED
         return RightsStatus.UNKNOWN
 
     def _interpret_rights_text(self, text: str) -> RightsStatus:
         """Interpret a free-text rights/reproduction field."""
         lower = text.lower()
+        restriction = _restriction(lower)
+        if restriction is not None:
+            return restriction
+        if _NO_KNOWN_COPYRIGHT.search(lower):
+            return RightsStatus.UNKNOWN
         if "public domain" in lower:
             return RightsStatus.PUBLIC_DOMAIN
         if "cc0" in lower or "creative commons zero" in lower:
@@ -206,10 +244,6 @@ class RightsEvaluator:
             return RightsStatus.CC_BY_SA
         if "creative commons" in lower and "by" in lower:
             return RightsStatus.CC_BY
-        if "no known copyright" in lower:
-            return RightsStatus.PUBLIC_DOMAIN
-        if "copyright" in lower or "restricted" in lower or "permission required" in lower:
-            return RightsStatus.RESTRICTED
         return RightsStatus.UNKNOWN
 
     def _build_reason(
@@ -237,14 +271,22 @@ def _best_of(
 
     Precedence:
       1. An explicit restriction always wins.
-      2. Between two auto-publishable statuses, the first (strongest) wins.
-      3. A status inside the auto-publish policy beats one outside it, so a
-         public-domain flag is not overridden by a CC BY license string.
+      2. Attribution and share-alike obligations survive permissive flags.
+      3. Between two auto-publishable statuses, the first wins.
       4. Otherwise prefer any permissive status over a non-permissive one.
     """
     if candidate in RESTRICTIVE_STATUSES:
         return candidate
     if current in RESTRICTIVE_STATUSES:
+        return current
+
+    # Artwork rights and reproduction licences may differ. A public-domain
+    # flag cannot erase an explicit reproduction licence's obligations.
+    if RightsStatus.CC_BY_SA in (current, candidate):
+        return RightsStatus.CC_BY_SA
+    if candidate in ATTRIBUTION_REQUIRED_STATUSES:
+        return candidate
+    if current in ATTRIBUTION_REQUIRED_STATUSES:
         return current
 
     current_allowed = current in auto_publishable

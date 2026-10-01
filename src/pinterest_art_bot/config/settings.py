@@ -20,7 +20,11 @@ from pathlib import Path
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from pinterest_art_bot.domain.rights import AUTO_PUBLISHABLE_STATUSES, RightsStatus
+from pinterest_art_bot.domain.rights import (
+    AUTO_PUBLISHABLE_STATUSES,
+    PUBLISHABLE_STATUSES,
+    RightsStatus,
+)
 
 DEFAULT_USER_AGENT = (
     "pinterest-artfolio-bot/0.1.0 (+https://github.com/pinterest-artfolio-bot; contact@example.com)"
@@ -127,7 +131,7 @@ class Settings(BaseSettings):
         description="User-Agent sent to museum APIs.",
     )
     default_museum: str = Field(
-        default="artic",
+        default="cleveland",
         description="Museum source id used when none is specified.",
     )
     default_museum_limit: int = Field(
@@ -356,6 +360,14 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"Unknown rights status in RIGHTS_AUTO_PUBLISHABLE_STATUSES: {unknown_statuses}. "
                 f"Valid values: {sorted(status.value for status in RightsStatus)}"
+            )
+
+        if any(
+            RightsStatus(value) not in PUBLISHABLE_STATUSES
+            for value in self.rights_auto_publishable_statuses
+        ):
+            raise ValueError(
+                "Only permissive rights statuses can be configured for automatic publication."
             )
 
         if self.pinterest_auto_create_boards and not publishing:

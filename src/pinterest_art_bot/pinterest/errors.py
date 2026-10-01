@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pinterest_art_bot.pinterest.models import PinterestPin
+
 
 class PinterestError(Exception):
     """Base class for Pinterest API errors."""
@@ -13,6 +18,27 @@ class PinterestError(Exception):
 
 class PinterestAuthError(PinterestError):
     """Authentication/authorization failure."""
+
+
+class PinterestIncompleteScanError(PinterestError):
+    """A bounded or malformed listing cannot establish resource absence.
+
+    Partial Pins remain useful as positive evidence during reconciliation, but
+    must never be interpreted as a complete list.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        partial_pins: list[PinterestPin] | None = None,
+        pages_scanned: int = 0,
+        bookmark: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.partial_pins = partial_pins or []
+        self.pages_scanned = pages_scanned
+        self.bookmark = bookmark
 
 
 class PinterestRateLimitError(PinterestError):

@@ -31,7 +31,8 @@ def settings(**overrides) -> Settings:
 
 def http_client(payload: dict) -> HttpPinterestClient:
     """HTTP client whose transport returns a fixed payload."""
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    complete_payload = {"bookmark": None, **payload}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=complete_payload))
     client = httpx.AsyncClient(transport=transport, base_url="https://api.pinterest.com/v5")
     return HttpPinterestClient(settings(), client=client)
 

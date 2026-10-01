@@ -23,12 +23,15 @@ env/
 
 # Environment / secrets
 .env
-.env.local
-.env.production
+.env.*
+!.env.example
 
 # Testing
 .pytest_cache/
 .coverage
+.coverage.*
+coverage.xml
+.hypothesis/
 htmlcov/
 .mypy_cache/
 
@@ -53,7 +56,9 @@ Thumbs.db
 *.sqlite3-shm
 data/state/
 
-# Scheduler single-instance lock (runtime PID file, see pipeline/lock.py)
+# Scheduler single-instance lock. This file PERSISTS by design and is a
+# rendezvous point, not a disposable PID file: deleting it while the scheduler
+# runs lets a second scheduler start. Do not remove it manually.
 data/scheduler.lock
 
 # Media downloads (local cache)

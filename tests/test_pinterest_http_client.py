@@ -4,6 +4,7 @@ Uses httpx MockTransport: no network access, real code paths.
 """
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ from pinterest_art_bot.pinterest.errors import (
     PinterestAmbiguousWriteError,
     PinterestAuthError,
     PinterestError,
+    PinterestIncompleteScanError,
     PinterestRateLimitError,
 )
 from pinterest_art_bot.pinterest.models import CreateBoardRequest, CreatePinRequest
@@ -49,7 +51,7 @@ class TestConstruction:
 
         def handler(request: httpx.Request) -> httpx.Response:
             captured["auth"] = request.headers.get("authorization")
-            return httpx.Response(200, json={"items": []})
+            return httpx.Response(200, json={"items": [], "bookmark": None})
 
         client = build_client(handler)
         import asyncio
@@ -70,7 +72,9 @@ class TestReads:
                     200,
                     json={"items": [{"id": "1", "name": "Impressionism"}], "bookmark": "next"},
                 )
-            return httpx.Response(200, json={"items": [{"id": "2", "name": "Baroque Art"}]})
+            return httpx.Response(
+                200, json={"items": [{"id": "2", "name": "Baroque Art"}], "bookmark": None}
+            )
 
         client = build_client(handler)
         boards = asyncio_boards(client)
@@ -84,7 +88,7 @@ class TestReads:
             calls["n"] += 1
             if calls["n"] < 3:
                 return httpx.Response(503, json={"message": "unavailable"})
-            return httpx.Response(200, json={"items": []})
+            return httpx.Response(200, json={"items": [], "bookmark": None})
 
         client = build_client(handler)
         assert asyncio_boards(client) == []
@@ -141,7 +145,9 @@ class TestReads:
                     200,
                     json={"items": [{"id": "1", "board_id": "5"}], "bookmark": "b2"},
                 )
-            return httpx.Response(200, json={"items": [{"id": "2", "board_id": "5"}]})
+            return httpx.Response(
+                200, json={"items": [{"id": "2", "board_id": "5"}], "bookmark": None}
+            )
 
         client = build_client(handler)
         import asyncio
@@ -175,7 +181,11 @@ class TestWrites:
         )
         assert pin.id == "555"
         assert captured["url"].endswith("/pins")
-        assert '"media_source_url"' in captured["body"]
+        assert json.loads(captured["body"])["media_source"] == {
+            "source_type": "image_url",
+            "url": "https://example.org/lilies.jpg",
+        }
+        assert "media_source_url" not in json.loads(captured["body"])
 
     def test_transport_failure_is_ambiguous_and_never_retried(self):
         calls = {"n": 0}
@@ -275,13 +285,16 @@ class TestBoardScanLimits:
             )
 
         client = build_client(handler)
-        pins = await client.list_board_pins("5", max_pages=2)
-        assert len(pins) == 200
+        with pytest.raises(PinterestIncompleteScanError) as error:
+            await client.list_board_pins("5", max_pages=2)
+        assert len(error.value.partial_pins) == 200
+        assert error.value.pages_scanned == 2
+        assert error.value.bookmark is not None
 
     async def test_scan_ends_when_bookmark_is_exhausted(self):
         def handler(request: httpx.Request) -> httpx.Response:
             if "bookmark" in request.url.params:
-                return httpx.Response(200, json={"items": []})
+                return httpx.Response(200, json={"items": [], "bookmark": None})
             return httpx.Response(
                 200,
                 json={"items": [{"id": "1", "board_id": "5"}], "bookmark": "page2"},
@@ -453,7 +466,9 @@ class TestReadBehaviourUnchanged:
             calls["get"] += 1
             if calls["get"] < 3:
                 return httpx.Response(503, json={"message": "unavailable"})
-            return httpx.Response(200, json={"items": [{"id": "1", "name": "Baroque Art"}]})
+            return httpx.Response(
+                200, json={"items": [{"id": "1", "name": "Baroque Art"}], "bookmark": None}
+            )
 
         client = build_client(handler)
         assert [b.name for b in asyncio_boards(client)] == ["Baroque Art"]

@@ -185,8 +185,7 @@ class PinComposer:
         context = self.build_context(artwork, movement_name, board_target)
         body = self._renderer(movement_name, board_target).render_description(context)
 
-        lines: list[str] = [body] if body else []
-        lines.extend(self._license_lines(artwork, rights))
+        lines = self._license_lines(artwork, rights)
 
         if rights.requires_attribution:
             attribution = rights.attribution_text or artwork.credit_line
@@ -197,7 +196,17 @@ class PinComposer:
                 # but a Pin must never imply unattributed reuse.
                 lines.append("Credit: not stated by the source museum")
 
-        return truncate(sanitize("\n".join(lines)), self._description_limit)
+        disclosure = sanitize("\n".join(lines))
+        body = sanitize(body)
+        if self._description_limit > 0:
+            if len(disclosure) > self._description_limit:
+                raise ValueError(
+                    "Pin description limit cannot fit the complete licence disclosure."
+                )
+            remaining = self._description_limit - len(disclosure) - 1
+            # truncate() treats zero as unlimited, so handle no room explicitly.
+            body = truncate(body, remaining) if remaining > 0 else ""
+        return f"{body}\n{disclosure}" if body else disclosure
 
     def _license_lines(
         self,

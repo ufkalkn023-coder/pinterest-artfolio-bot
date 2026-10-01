@@ -20,13 +20,11 @@ from pydantic import BaseModel, Field
 
 from pinterest_art_bot.domain.publication import PublicationRecord, PublicationState
 from pinterest_art_bot.pinterest.client import PinterestClient
+from pinterest_art_bot.pinterest.errors import PinterestError, PinterestIncompleteScanError
 from pinterest_art_bot.pinterest.models import PinterestPin
 from pinterest_art_bot.state.repository import StateRepository
 
 logger = structlog.get_logger()
-
-# Must match the client's page size, used only to detect a truncated scan.
-_BOARD_PAGE_SIZE = 100
 
 
 class ReconciliationOutcome(StrEnum):
@@ -140,7 +138,10 @@ class AmbiguousWriteReconciler:
     # ── Strategies ──────────────────────────────────────────────────
     async def _reconcile_known_pin(self, record: PublicationRecord) -> ReconciliationResult:
         """We know the Pin ID: either the Pin exists or it definitively does not."""
-        pin = await self._client.get_pin(record.pin_id or "")
+        try:
+            pin = await self._client.get_pin(record.pin_id or "")
+        except PinterestError as error:
+            return await self._require_manual_review(record, str(error))
         if pin is not None:
             return await self._mark_published(record, pin)
 
@@ -160,7 +161,14 @@ class AmbiguousWriteReconciler:
         assert board_target is not None  # guarded by _has_board_and_link
         board_id = board_target.board_id or ""
 
-        pins = await self._client.list_board_pins(board_id, max_pages=self._max_pages_per_board)
+        incomplete_reason: str | None = None
+        try:
+            pins = await self._client.list_board_pins(board_id, max_pages=self._max_pages_per_board)
+        except PinterestIncompleteScanError as error:
+            pins = error.partial_pins
+            incomplete_reason = str(error)
+        except PinterestError as error:
+            return await self._require_manual_review(record, str(error))
 
         for pin in pins:
             if _pin_matches(record, pin):
@@ -168,11 +176,15 @@ class AmbiguousWriteReconciler:
 
         # Only a complete scan proves absence. A capped scan may have missed the
         # Pin, so the record stays AMBIGUOUS instead of being wrongly resolved.
-        if len(pins) >= self._max_pages_per_board * _BOARD_PAGE_SIZE:
+        if incomplete_reason is not None:
+            return await self._require_manual_review(record, incomplete_reason)
+
+        # Pinterest may rehost or transform the source image. A failed image URL
+        # comparison cannot establish absence; a recorded source link is needed.
+        if not record.link:
             return await self._require_manual_review(
                 record,
-                f"Board {board_id} has more Pins than the scan budget "
-                f"({self._max_pages_per_board} pages). Raise the limit to reconcile this record.",
+                "No recorded source link is available. Image URL comparisons cannot prove absence.",
             )
 
         return await self._mark_reconciled(

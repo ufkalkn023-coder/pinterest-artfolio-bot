@@ -8,6 +8,7 @@ import pytest
 
 from pinterest_art_bot.pipeline.lock import LockUnavailableError, ProcessLock
 from pinterest_art_bot.pipeline.scheduler import ScheduledRunResult, Scheduler
+from tests.conftest import assert_lock_is_free, assert_refused
 
 
 class _StubRunner:
@@ -25,7 +26,7 @@ class TestAcquisition:
         with lock:
             assert lock.held is True
             assert lock.path.exists()
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)
 
     def test_second_lock_is_refused(self, tmp_path):
         path = tmp_path / "scheduler.lock"
@@ -33,8 +34,7 @@ class TestAcquisition:
         first.acquire()
 
         second = ProcessLock(path)
-        with pytest.raises(LockUnavailableError, match="already running"):
-            second.acquire()
+        assert_refused(second)
 
         first.release()
         # Once released, the next process may take it.
@@ -57,7 +57,7 @@ class TestAcquisition:
         lock.acquire()
         lock.release()
         lock.release()
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)
 
     def test_release_without_acquire_is_safe(self, tmp_path):
         lock = ProcessLock(tmp_path / "scheduler.lock")
@@ -65,8 +65,15 @@ class TestAcquisition:
         assert lock.held is False
 
 
-class TestStaleLocks:
-    def test_stale_lock_is_reclaimed(self, tmp_path):
+class TestLeftoverLockFiles:
+    """A leftover file never blocks acquisition: ownership is the kernel lock.
+
+    These previously drove a stale-PID reclamation path. No reclaim step exists
+    any more, so a leftover file -- whatever it contains -- is simply
+    acquirable, because no process holds the advisory lock any more.
+    """
+
+    def test_dead_pid_in_leftover_file_is_acquirable(self, tmp_path):
         path = tmp_path / "scheduler.lock"
         # A PID that cannot be running.
         path.write_text("999999999")
@@ -76,7 +83,7 @@ class TestStaleLocks:
         assert lock.path.read_text().strip() == str(os.getpid())
         lock.release()
 
-    def test_unreadable_lock_is_reclaimed(self, tmp_path):
+    def test_garbage_in_leftover_file_is_acquirable(self, tmp_path):
         path = tmp_path / "scheduler.lock"
         path.write_text("not a pid")
 
@@ -85,7 +92,7 @@ class TestStaleLocks:
         assert lock.held is True
         lock.release()
 
-    def test_empty_lock_is_reclaimed(self, tmp_path):
+    def test_empty_leftover_file_is_acquirable(self, tmp_path):
         path = tmp_path / "scheduler.lock"
         path.write_text("   ")
 
@@ -93,7 +100,7 @@ class TestStaleLocks:
         lock.acquire()
         lock.release()
 
-    def test_invalid_pid_is_treated_as_dead(self, tmp_path):
+    def test_zero_pid_in_leftover_file_is_acquirable(self, tmp_path):
         path = tmp_path / "scheduler.lock"
         path.write_text("0")
 
@@ -105,7 +112,7 @@ class TestStaleLocks:
         lock = ProcessLock(tmp_path / "scheduler.lock")
         with pytest.raises(RuntimeError), lock:
             raise RuntimeError("run failed")
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)
 
 
 class _CountingLock(ProcessLock):
@@ -174,7 +181,7 @@ class TestSchedulerLockLifecycle:
 
         asyncio.run(scheduler.run_forever())
 
-        assert path.exists() is False, "a graceful exit must not leave a dead PID lock"
+        assert_lock_is_free(path)
 
     def test_stop_request_before_start_releases_the_lock(self, tmp_path):
         """The zero-iteration exit path is a real exit path too."""
@@ -183,10 +190,11 @@ class TestSchedulerLockLifecycle:
         scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
         scheduler.request_stop()
 
-        results = asyncio.run(scheduler.run_forever())
+        # Bounded so a blocking-flock regression fails instead of hanging.
+        results = asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
         assert results == []
-        assert path.exists() is False
+        assert_lock_is_free(path)
 
     def test_stop_requested_mid_run_releases_the_lock(self, tmp_path):
         path = tmp_path / "scheduler.lock"
@@ -200,7 +208,7 @@ class TestSchedulerLockLifecycle:
         scheduler.run_once = stop_after_first  # type: ignore[method-assign]
         asyncio.run(scheduler.run_forever())
 
-        assert path.exists() is False
+        assert_lock_is_free(path)
 
     def test_exception_propagates_and_still_releases(self, tmp_path):
         """B) The original exception must escape unchanged, lock released."""
@@ -213,9 +221,9 @@ class TestSchedulerLockLifecycle:
         scheduler.run_once = boom  # type: ignore[method-assign]
 
         with pytest.raises(RuntimeError, match="iteration exploded"):
-            asyncio.run(scheduler.run_forever())
+            asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
-        assert path.exists() is False, "an exception path must still release the lock"
+        assert_lock_is_free(path)
 
     def test_cancellation_propagates_and_still_releases(self, tmp_path):
         """C) asyncio.CancelledError escapes and the lock is released."""
@@ -243,7 +251,7 @@ class TestSchedulerLockLifecycle:
 
         asyncio.run(scenario())
 
-        assert path.exists() is False, "cancellation must still release the lock"
+        assert_lock_is_free(path)
 
     def test_failed_acquisition_does_not_remove_the_other_lock(self, tmp_path):
         """D) A scheduler that never acquired the lock must never release it."""
@@ -253,33 +261,53 @@ class TestSchedulerLockLifecycle:
         try:
             scheduler = self._scheduler(path)
             with pytest.raises(LockUnavailableError):
-                asyncio.run(scheduler.run_forever())
+                asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
-            # The holder's lock is intact, still naming a live process.
-            assert path.exists() is True
-            assert path.read_text().strip() == str(os.getpid())
+            # The holder still excludes a contender: that, not the presence of
+            # the file, is what "its lock survived" means.
+            third = ProcessLock(path)
+            assert_refused(third)
 
             # And the blocked scheduler did not claim ownership of it.
             scheduler.release()
-            assert path.exists() is True
+            assert_refused(ProcessLock(path))
         finally:
             holder.release()
 
-    def test_stale_lock_is_still_reclaimed_after_a_hard_crash(self, tmp_path):
-        """E) Stale-PID reclamation remains necessary and unchanged.
+    def test_leftover_file_after_a_hard_crash_is_acquirable(self, tmp_path):
+        """E) A hard crash must not wedge the scheduler or grant double ownership.
 
-        No `finally` can run on SIGKILL or power loss, so the file survives and
-        the next process must be able to take it.
+        No ``finally`` runs on SIGKILL, so the file survives. The kernel already
+        dropped the lock, so the next process must be able to take it with no
+        PID inspection and no reclamation step.
         """
         path = tmp_path / "scheduler.lock"
         path.write_text("999999999")  # a PID that cannot be running
 
         scheduler = self._scheduler(path)
         scheduler.run_once = self._fast_run_once()  # type: ignore[method-assign]
-        results = asyncio.run(scheduler.run_forever())
+        # Bounded so a blocking-flock regression fails instead of hanging.
+        results = asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
         assert len(results) == 1
-        assert path.exists() is False
+        assert_lock_is_free(path)
+
+    def test_recycled_pid_in_a_leftover_file_does_not_wedge(self, tmp_path):
+        """A PID that is alive but unrelated must not block acquisition.
+
+        The old design inferred ownership from ``os.kill(pid, 0)`` and consulted
+        the PID, so a leftover file whose PID had been recycled looked held
+        forever. Ownership is now the kernel lock, so the PID is irrelevant.
+        """
+        path = tmp_path / "scheduler.lock"
+        path.write_text(str(os.getpid()))  # live PID, but not an owner
+
+        lock = ProcessLock(path)
+        lock.acquire()  # must not raise, despite the file naming a live PID
+        assert lock.held is True
+        lock.release()
+
+        assert_lock_is_free(path)
 
 
 class TestLockOwnershipInvariants:
@@ -319,7 +347,7 @@ class TestLockOwnershipInvariants:
 
         assert lock.acquire_calls == 1
         assert lock.release_calls == 1
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)
 
     def test_an_extra_release_by_a_caller_changes_nothing(self, tmp_path):
         """A second owner calling release() is idempotent, not destructive."""
@@ -331,7 +359,7 @@ class TestLockOwnershipInvariants:
         scheduler.release()
         scheduler.release()
 
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)
 
     def test_disabled_gate_never_takes_the_lock(self, tmp_path):
         """can_schedule is checked before acquire(); a regression would not."""
@@ -355,11 +383,11 @@ class TestLockOwnershipInvariants:
         )
 
         with pytest.raises(ScheduleDisabledError):
-            asyncio.run(scheduler.run_forever())
+            asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
         assert lock.acquire_calls == 0
         assert lock.release_calls == 0
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)
 
     def test_failed_acquisition_never_calls_release(self, tmp_path):
         """Ownership rule: no release for a lock we never took.
@@ -376,12 +404,12 @@ class TestLockOwnershipInvariants:
 
         try:
             with pytest.raises(LockUnavailableError):
-                asyncio.run(scheduler.run_forever())
+                asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
             assert spy.acquire_calls == 1
             assert spy.release_calls == 0, "must not release a lock it never acquired"
-            # The live holder's lock is untouched and still names this process.
-            assert path.read_text().strip() == str(os.getpid())
+            # The live holder still excludes a contender.
+            assert_refused(ProcessLock(path))
         finally:
             holder.release()
 
@@ -408,6 +436,6 @@ class TestLockOwnershipInvariants:
         scheduler._reconcile = failing_reconcile  # type: ignore[method-assign]
 
         with pytest.raises(RuntimeError, match="reconcile exploded"):
-            asyncio.run(scheduler.run_forever())
+            asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
 
-        assert lock.path.exists() is False
+        assert_lock_is_free(lock.path)

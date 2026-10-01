@@ -6,11 +6,12 @@ adapter expected flat strings. Unit tests were written against the same wrong
 assumption, so nothing caught it until a live run.
 
 These fixtures are recorded from the real APIs (`tests/fixtures/*.json`, trimmed
-to the fields the adapters read) and asserted here, so an upstream shape change
-fails in CI instead of in production. Rijksmuseum's fixture is synthetic because
+to the fields the adapters read) and asserted here to catch adapter regressions.
+Upstream drift requires opt-in live checks and deliberate fixture refresh.
+Rijksmuseum's fixture is synthetic because
 that API needs a key; its shape is documented in the adapter docstring.
 
-Re-record with: pytest --record-fixtures
+Refresh fixtures manually from official read-only API responses after verifying a schema change.
 """
 
 import json
@@ -21,11 +22,13 @@ import httpx
 import pytest
 
 from pinterest_art_bot.domain.artwork import Artwork
+from pinterest_art_bot.domain.rights import RightsStatus
 from pinterest_art_bot.museums.artic.adapter import ARTIC_BASE_URL, ArticMuseumProvider
 from pinterest_art_bot.museums.base import SearchQuery
 from pinterest_art_bot.museums.cleveland.adapter import ClevelandMuseumProvider
 from pinterest_art_bot.museums.met.adapter import MET_BASE_URL, MetMuseumProvider
 from pinterest_art_bot.museums.rijksmuseum.adapter import RijksmuseumProvider
+from pinterest_art_bot.rights.evaluator import RightsEvaluator
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -191,9 +194,9 @@ class TestClevelandContract:
             page = await ClevelandMuseumProvider(http).discover(page_size=2)
 
         for artwork in page.artworks:
-            if artwork.rights_text:
-                assert "CC0" in artwork.rights_text
-                assert artwork.public_domain is True
+            assert artwork.license == "CC0"
+            assert artwork.public_domain is None
+            assert RightsEvaluator().evaluate(artwork).status == RightsStatus.CC0
 
 
 class TestRijksmuseumContract:

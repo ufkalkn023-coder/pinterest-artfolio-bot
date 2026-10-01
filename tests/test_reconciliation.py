@@ -106,7 +106,7 @@ class TestBoardScan:
                 media_source_url="https://images.metmuseum.org/436535.jpg",
             )
         )
-        await ambiguous_record(repo, board_id=board.id, pin_id=None)
+        await ambiguous_record(repo, board_id=board.id, pin_id=None, link=None)
 
         summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
         assert summary.published == 1
@@ -208,7 +208,7 @@ class TestWorkBudget:
         client = StubPinterestClient()
         board = await client.create_board(CreateBoardRequest(name="Impressionism"))
         # A board big enough to exhaust a one-page budget.
-        for i in range(100):
+        for i in range(101):
             await client.create_pin(
                 CreatePinRequest(
                     board_id=board.id,

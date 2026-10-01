@@ -30,24 +30,22 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install dependencies
-        run: |
-          uv venv
-          uv pip install -e ".[dev]"
+        run: uv sync --locked --all-extras
 
       - name: Ruff check
-        run: uv run ruff check .
+        run: uv run --locked ruff check .
 
       - name: Ruff format check
-        run: uv run ruff format --check .
+        run: uv run --locked ruff format --check .
 
       - name: Type check
-        run: uv run mypy
+        run: uv run --locked mypy
 
       - name: Run tests
-        run: uv run pytest -v --tb=short
+        run: uv run --locked pytest -v --tb=short
 
       - name: Verify contract fixtures are current
-        run: uv run pytest tests/test_contracts.py -q
+        run: uv run --locked pytest tests/test_contracts.py -q
 
   coverage-gate:
     runs-on: ubuntu-latest
@@ -63,13 +61,11 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install dependencies
-        run: |
-          uv venv
-          uv pip install -e ".[dev]"
+        run: uv sync --locked --all-extras
 
       - name: Coverage gate
         run: |
-          uv run pytest -q \
+          uv run --locked pytest -q \
             --cov=pinterest_art_bot \
             --cov-report=term-missing \
             --cov-report=xml \
@@ -98,14 +94,12 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install dependencies
-        run: |
-          uv venv
-          uv pip install -e ".[dev]"
+        run: uv sync --locked --all-extras
 
       - name: Status reports every production switch as OFF
         run: |
-          uv run pinterest-art-bot status --json > status.json
-          uv run python - <<'PY'
+          uv run --locked pinterest-art-bot status --json > status.json
+          uv run --locked python - <<'PY'
           import json
           payload = json.load(open("status.json"))
           switches = payload["safety_switches"]
@@ -133,9 +127,7 @@ jobs:
         uses: astral-sh/setup-uv@v3
 
       - name: Install dependencies
-        run: |
-          uv venv
-          uv pip install -e ".[dev]"
+        run: uv sync --locked --all-extras
 
       - name: Live museum API smoke tests
-        run: uv run pytest -m live -v --tb=short
+        run: uv run --locked pytest -m live -v --tb=short

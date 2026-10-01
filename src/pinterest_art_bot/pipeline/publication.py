@@ -25,6 +25,7 @@ from pinterest_art_bot.domain.publication import (
     PublicationState,
 )
 from pinterest_art_bot.domain.rights import RightsEvaluation
+from pinterest_art_bot.domain.work_identity import work_identity
 from pinterest_art_bot.media.preparation import ImagePreparer, MediaMode
 from pinterest_art_bot.pinterest.boards_sync import normalize_board_name
 from pinterest_art_bot.pinterest.client import PinterestClient
@@ -52,6 +53,7 @@ class PublicationService:
         remote_board_ids: dict[str, str] | None = None,
         per_board_daily_limit: int = 0,
         preparer: ImagePreparer | None = None,
+        cross_source_dedup_enabled: bool = True,
     ) -> None:
         self._client = client
         self._state_repo = state_repo
@@ -59,6 +61,7 @@ class PublicationService:
         self._remote_board_ids = remote_board_ids or {}
         self._per_board_daily_limit = per_board_daily_limit
         self._preparer = preparer
+        self._cross_source_dedup_enabled = cross_source_dedup_enabled
         self._attempts_this_run = 0
         self._per_board_writes: dict[str, int] = {}
         # Board activity is loaded once per run so rotation stays cheap.
@@ -157,6 +160,16 @@ class PublicationService:
         movement_name = classification.primary_movement.value
         confidence = classification.confidence
 
+        # Publication history may outlive the current processing record.
+        if await self._state_repo.artwork_was_published(canonical_id):
+            return PipelineItemResult(
+                canonical_id=canonical_id,
+                title=artwork.title,
+                decision=PipelineDecision.ALREADY_PUBLISHED,
+                reason=f"Artwork {canonical_id} is present in authoritative publication history.",
+                image_sha256=image_sha256,
+            )
+
         board_id = self.resolve_board_id(target_board)
         if not board_id:
             return PipelineItemResult(
@@ -231,6 +244,14 @@ class PublicationService:
             link=artwork.museum_object_url,
         )
         await self._state_repo.save_record(record)
+
+        # All duplicate signals must be durable before the non-idempotent POST.
+        # An ambiguous response or process crash must also block another source's
+        # differently photographed record of this work.
+        if self._cross_source_dedup_enabled:
+            identity = work_identity(artwork)
+            if identity.is_comparable:
+                await self._state_repo.record_work_identity(identity.key, canonical_id, identity)
 
         request = CreatePinRequest(
             board_id=board_id,

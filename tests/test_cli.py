@@ -18,6 +18,8 @@ from pinterest_art_bot.cli import (
 )
 from pinterest_art_bot.config.settings import Settings
 from pinterest_art_bot.state.repository import InMemoryStateRepository
+from tests.conftest import assert_lock_is_free as _assert_lock_is_free
+from tests.conftest import assert_refused
 
 
 @pytest.fixture(autouse=True)
@@ -496,7 +498,6 @@ class TestScheduleLockLifecycle:
 
     def test_release_is_called_exactly_once_by_the_cli_path(self, monkeypatch, tmp_path, capsys):
         """Guards against the `finally: scheduler.release()` returning."""
-        from pathlib import Path
 
         from pinterest_art_bot.pipeline.lock import ProcessLock as RealLock
 
@@ -513,11 +514,10 @@ class TestScheduleLockLifecycle:
         self._run_schedule(monkeypatch, tmp_path)
 
         assert len(calls) == 1, f"the lock must be released exactly once, got {len(calls)}"
-        assert Path(lock).exists() is False
+        _assert_lock_is_free(lock)
 
     def test_lock_unavailable_path_leaves_the_other_lock_alone(self, monkeypatch, tmp_path, capsys):
         """A second scheduler is refused, and the first one's lock survives."""
-        from pathlib import Path
 
         from pinterest_art_bot.pipeline.lock import ProcessLock
 
@@ -528,14 +528,17 @@ class TestScheduleLockLifecycle:
             result = self._run_schedule(monkeypatch, tmp_path, lock_path=lock_path)
             assert result == EXIT_BLOCKED
             assert "already running" in capsys.readouterr().err
-            assert Path(lock_path).exists() is True
-            assert Path(lock_path).read_text().strip() == str(__import__("os").getpid())
+
+            # The holder must still exclude a contender. Merely finding the file
+            # present proves nothing now that the file always exists.
+            from pinterest_art_bot.pipeline.lock import ProcessLock
+
+            assert_refused(ProcessLock(lock_path))
         finally:
             holder.release()
 
-    def test_keyboard_interrupt_path_leaves_no_lock_file(self, monkeypatch, tmp_path, capsys):
+    def test_keyboard_interrupt_path_releases_the_lock(self, monkeypatch, tmp_path, capsys):
         """Ctrl-C during the run must still release, via run_forever's finally."""
-        from pathlib import Path
 
         import pinterest_art_bot.cli as cli_module
         from pinterest_art_bot.pipeline.models import DiscoveryRequest
@@ -567,7 +570,7 @@ class TestScheduleLockLifecycle:
 
         assert cli_module.main(["schedule"]) == EXIT_OK
         capsys.readouterr()
-        assert Path(lock).exists() is False, "an interrupted run must still release"
+        _assert_lock_is_free(lock)
 
     def _run_schedule(self, monkeypatch, tmp_path, **overrides):
         import pinterest_art_bot.cli as cli_module
@@ -611,9 +614,10 @@ class TestScheduleLockLifecycle:
         from pinterest_art_bot.pipeline.models import DiscoveryRequest, PipelineRunSummary
 
         lock = tmp_path / "cli.lock"
-        observed: list[bool] = []
+        observed: list[str] = []
 
         import pinterest_art_bot.cli as cli_module
+        from pinterest_art_bot.pipeline.lock import LockUnavailableError, ProcessLock
 
         base = {
             "_env_file": None,
@@ -633,7 +637,17 @@ class TestScheduleLockLifecycle:
             app = original_build(settings)
 
             async def observing_run(request: DiscoveryRequest):
-                observed.append(lock.exists())
+                # The lock file persists whether or not it is held, so its
+                # existence proves nothing. Being EXCLUDED proves ownership, so
+                # attempt a real contending acquisition from inside the loop.
+                contender = ProcessLock(lock)
+                try:
+                    contender.acquire()
+                except LockUnavailableError:
+                    observed.append("refused")
+                else:
+                    contender.release()
+                    observed.append("acquired")
                 return PipelineRunSummary(run_id="run_x", museum=request.museum)
 
             app.runner.run = observing_run  # type: ignore[method-assign]
@@ -644,15 +658,14 @@ class TestScheduleLockLifecycle:
         assert cli_module.main(["schedule"]) == EXIT_OK
         capsys.readouterr()
 
-        assert observed == [True], "the scheduler must hold the lock while iterating"
-        assert lock.exists() is False, "and release it when the run ends"
+        assert observed == ["refused"], "a contender must be refused while the loop runs"
+        _assert_lock_is_free(lock)
 
     def test_still_blocked_when_schedule_switch_is_off(self, monkeypatch, tmp_path, capsys):
-        from pathlib import Path
 
         lock = tmp_path / "cli.lock"
         result = self._run_schedule(
             monkeypatch, tmp_path, pinterest_production_schedule_enabled=False
         )
         assert result == EXIT_BLOCKED
-        assert Path(lock).exists() is False
+        _assert_lock_is_free(lock)

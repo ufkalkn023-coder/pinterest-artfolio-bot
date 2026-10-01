@@ -97,6 +97,39 @@ class TestTitleAndAltText:
 
 
 class TestLicenseDisclosure:
+    def test_long_copy_preserves_complete_disclosure(self):
+        from pinterest_art_bot.pipeline.pin_templates import PinTemplate, PinTextConfig
+
+        composer = PinComposer(
+            text_config=PinTextConfig(default=PinTemplate(description="x" * 1000))
+        )
+        description = composer.build_description(
+            artwork(), "impressionism", evaluation(RightsStatus.CC0)
+        )
+        assert len(description) <= 800
+        assert LICENSE_URLS[RightsStatus.CC0] in description
+
+    def test_description_too_small_for_disclosure_fails_closed(self):
+        with pytest.raises(ValueError, match="disclosure"):
+            PinComposer(description_max_length=40).build_description(
+                artwork(), "impressionism", evaluation(RightsStatus.CC0)
+            )
+
+    def test_long_copy_preserves_required_credit(self):
+        from pinterest_art_bot.pipeline.pin_templates import PinTemplate, PinTextConfig
+
+        composer = PinComposer(
+            text_config=PinTextConfig(default=PinTemplate(description="x" * 1000))
+        )
+        description = composer.build_description(
+            artwork(),
+            "impressionism",
+            evaluation(RightsStatus.CC_BY, attribution_text="Photo by Museum"),
+        )
+        assert "Credit: Photo by Museum" in description
+        assert "https://creativecommons.org/licenses/by/4.0/" in description
+        assert len(description) <= 800
+
     def test_public_domain_states_source_credit(self):
         description = PinComposer().build_description(
             artwork(credit_line="Purchase, 1993"),
@@ -161,9 +194,10 @@ class TestCompose:
         assert meta.board_target.board_id == "55"
 
     def test_description_respects_configured_limit(self):
-        composer = PinComposer(description_max_length=40)
+        composer = PinComposer(description_max_length=150)
         meta = composer.compose(artwork(), "impressionism", evaluation(RightsStatus.CC0), BOARD)
-        assert len(meta.description) == 40
+        assert len(meta.description) == 150
+        assert "https://creativecommons.org/publicdomain/zero/1.0/" in meta.description
 
     def test_description_includes_movement_and_collection(self):
         meta = PinComposer().compose(

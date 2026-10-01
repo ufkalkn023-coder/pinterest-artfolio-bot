@@ -139,7 +139,10 @@ class SqliteStateRepository:
         """Apply durability and concurrency pragmas."""
         if not self._in_memory:
             self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
+        # Persist the PUBLISHING marker before a remote non-idempotent write.
+        # NORMAL can lose committed transactions on power loss, permitting a
+        # duplicate Pin when both the marker and publication history disappear.
+        self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
@@ -271,7 +274,23 @@ class SqliteStateRepository:
     async def _run(self, func: Callable[..., T], *args: Any) -> T:
         """Execute a synchronous DB operation off the event loop, serialised."""
         async with self._lock:
-            return await asyncio.to_thread(func, *args)
+            worker = asyncio.create_task(asyncio.to_thread(func, *args))
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Cancelling to_thread does not stop the underlying thread.
+                # Keep this connection exclusively owned until it finishes,
+                # including when the caller cancels us repeatedly.
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if not worker.cancelled() and (error := worker.exception()) is not None:
+                    logger.error("cancelled_state_operation_failed", error=str(error))
+                raise
 
     # ── Synchronous implementations ─────────────────────────────────
     def _get_record_sync(self, artwork_id: str) -> PublicationRecord | None:
@@ -368,26 +387,29 @@ class SqliteStateRepository:
         return row is not None
 
     def _reserve_artwork_sync(self, artwork_id: str, run_id: str) -> bool:
-        # INVARIANT: published or ambiguous artworks are never reservable.
-        row = self._conn.execute(
-            "SELECT state FROM publications WHERE artwork_canonical_id = ?",
-            (artwork_id,),
-        ).fetchone()
-        if row and row["state"] in (
-            PublicationState.PUBLISHED.value,
-            PublicationState.AMBIGUOUS.value,
-        ):
-            return False
-
-        existing = self._conn.execute(
-            "SELECT run_id FROM reservations WHERE artwork_canonical_id = ?",
-            (artwork_id,),
-        ).fetchone()
-        if existing:
-            return bool(existing["run_id"] == run_id)
-
         try:
             with self._conn:
+                # Lock writers before checking state. A deferred transaction
+                # would let another connection publish/release between this
+                # read and the INSERT, granting a reservation from stale state.
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT state FROM publications WHERE artwork_canonical_id = ?",
+                    (artwork_id,),
+                ).fetchone()
+                if row and row["state"] in (
+                    PublicationState.PUBLISHED.value,
+                    PublicationState.AMBIGUOUS.value,
+                ):
+                    return False
+
+                existing = self._conn.execute(
+                    "SELECT run_id FROM reservations WHERE artwork_canonical_id = ?",
+                    (artwork_id,),
+                ).fetchone()
+                if existing:
+                    return bool(existing["run_id"] == run_id)
+
                 self._conn.execute(
                     "INSERT INTO reservations "
                     "(artwork_canonical_id, run_id, reserved_at) VALUES (?, ?, ?)",
@@ -510,7 +532,7 @@ class SqliteStateRepository:
         cutoff = (datetime.now(UTC) - timedelta(seconds=timeout_seconds)).isoformat()
         placeholders = ",".join("?" for _ in IN_FLIGHT_STATES)
         rows = self._conn.execute(
-            f"SELECT record_json FROM publications "
+            f"SELECT record_json, state, updated_at FROM publications "
             f"WHERE state IN ({placeholders}) AND updated_at < ?",
             (*(state.value for state in IN_FLIGHT_STATES), cutoff),
         ).fetchall()
@@ -528,20 +550,27 @@ class SqliteStateRepository:
                     target,
                     reason=f"Abandoned in {record.state.value} for over {timeout_seconds}s",
                 )
-                self._conn.execute(
+                cursor = self._conn.execute(
                     """
                     UPDATE publications
                     SET state = ?, updated_at = ?, record_json = ?
                     WHERE artwork_canonical_id = ?
+                        AND state = ? AND updated_at = ? AND record_json = ?
                     """,
                     (
                         record.state.value,
-                        datetime.now(UTC).isoformat(),
+                        record.updated_at.isoformat(),
                         record.model_dump_json(),
                         record.artwork_canonical_id,
+                        row["state"],
+                        row["updated_at"],
+                        row["record_json"],
                     ),
                 )
-                swept.append(record.artwork_canonical_id)
+                # A publisher or reconciler may have changed this record after
+                # our SELECT. Only count the rows we actually recovered.
+                if cursor.rowcount:
+                    swept.append(record.artwork_canonical_id)
         return swept
 
     def _purge_run_history_sync(self, retention_seconds: int) -> int:

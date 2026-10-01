@@ -55,6 +55,7 @@ class Scheduler:
         self._settings = settings
         self._museum = museum or settings.default_museum
         self._stop = asyncio.Event()
+        self._running = False
         self._lock = lock or ProcessLock(Path(settings.scheduler_lock_path))
 
     def request_stop(self) -> None:
@@ -76,18 +77,26 @@ class Scheduler:
             raise ScheduleDisabledError(
                 "Scheduled runs are disabled (PINTEREST_PRODUCTION_SCHEDULE_ENABLED=false)."
             )
+        if self._running:
+            raise RuntimeError("This scheduler is already running.")
 
         # One scheduler at a time: a second loop would double API traffic.
         self._lock.acquire()
+        self._running = True
 
         try:
             return await self._run_loop()
         finally:
             # Covers the iteration cap, a stop request, an exception raised by an
             # iteration, and asyncio.CancelledError. A hard crash (SIGKILL, power
-            # loss) still leaves the file behind, which is what stale-PID
-            # reclamation in ProcessLock.acquire() exists for.
-            self._lock.release()
+            # loss) still leaves the file behind, but no cleanup step is needed
+            # for it: the lock is an advisory kernel lock, which the kernel drops
+            # when the process dies. Do not add an unlink-based reclaim here --
+            # unlinking a lock path is what lets two schedulers run at once.
+            try:
+                self._lock.release()
+            finally:
+                self._running = False
 
     async def _run_loop(self) -> list[ScheduledRunResult]:
         """The scheduler body. Runs only while this instance holds the lock."""
@@ -180,11 +189,17 @@ class Scheduler:
         client = self._runner.pinterest_client
         if client is None:
             return
-        reconciler = AmbiguousWriteReconciler(client, self._state_repo)
+        reconciler = AmbiguousWriteReconciler(
+            client,
+            self._state_repo,
+            max_records=self._settings.reconcile_max_records,
+            max_pages_per_board=self._settings.reconcile_max_pages_per_board,
+        )
         summary = await reconciler.reconcile_all()
         logger.info(
             "scheduled_reconciliation_completed",
             published=summary.published,
             reconciled=summary.reconciled,
             manual_review_required=summary.manual_review_required,
+            remaining=summary.remaining,
         )

@@ -147,6 +147,7 @@ class PipelineRunner:
                 boards_config=self.boards_config,
                 per_board_daily_limit=self.settings.max_pins_per_board_per_day,
                 preparer=self.image_preparer,
+                cross_source_dedup_enabled=self.settings.cross_source_dedup_enabled,
             )
             if pinterest_client is not None
             else None
@@ -258,9 +259,9 @@ class PipelineRunner:
         )
 
         # ── 2. Housekeeping and publication preparation ───────────────────
-        # Retention runs in every mode: abandoned reservations and rejected
-        # fingerprints would otherwise accumulate forever on a dry-run-only host.
-        purged = await self._run_housekeeping()
+        # A dry run may maintain plans and audit history, but must not change
+        # publication state, reservations, or durable deduplication signals.
+        purged = await self._run_housekeeping(publish=publish)
         logger.info("state_housekeeping_completed", **purged)
 
         pin_budget = 0
@@ -288,18 +289,45 @@ class PipelineRunner:
             headers={"User-Agent": self.settings.museum_user_agent},
         )
 
-        semaphore = asyncio.Semaphore(self.settings.pipeline_max_concurrency)
+        # Duplicate checks and the corresponding write form one ordered unit.
+        # Reservations only protect a canonical ID; different catalogue IDs can
+        # describe the same image or work. Dry-run processing remains concurrent.
+        semaphore = asyncio.Semaphore(1 if publish else self.settings.pipeline_max_concurrency)
+        publish_processing_failed = False
 
         async def process(artwork: Artwork) -> PipelineItemResult:
+            nonlocal publish_processing_failed
             async with semaphore:
-                return await self._process_single_artwork(
-                    artwork=artwork,
-                    run_id=run_id,
-                    summary=summary,
-                    http_client=client,
-                    publish=publish,
-                    pin_budget=pin_budget,
-                )
+                if publish_processing_failed:
+                    summary.errors += 1
+                    return PipelineItemResult(
+                        canonical_id=artwork.canonical_id,
+                        title=artwork.title,
+                        decision=PipelineDecision.ERROR,
+                        reason=(
+                            "Publishing stopped after an earlier unexpected processing failure. "
+                            "Its write outcome and duplicate signals require recovery first."
+                        ),
+                    )
+                try:
+                    result = await self._process_single_artwork(
+                        artwork=artwork,
+                        run_id=run_id,
+                        summary=summary,
+                        http_client=client,
+                        publish=publish,
+                        pin_budget=pin_budget,
+                    )
+                except BaseException:
+                    # gather(return_exceptions=True) can continue after an item
+                    # cancellation. Stop before releasing the publication gate:
+                    # committed state may no longer match the per-run caches.
+                    if publish:
+                        publish_processing_failed = True
+                    raise
+                if publish and result.decision == PipelineDecision.ERROR:
+                    publish_processing_failed = True
+                return result
 
         try:
             results = await asyncio.gather(
@@ -474,7 +502,7 @@ class PipelineRunner:
         routing = self.router.route(classification)
         return routing.target.board_key if routing.target else "~unrouted"
 
-    async def _run_housekeeping(self) -> dict[str, int]:
+    async def _run_housekeeping(self, *, publish: bool) -> dict[str, int]:
         """Apply retention policies. Never fatal: housekeeping is best-effort."""
         removed = {
             "expired_reservations": 0,
@@ -486,28 +514,30 @@ class PipelineRunner:
         try:
             # Recover writes abandoned by a crashed process, otherwise the record
             # would stay in-flight forever and be skipped by every future run.
-            swept = await repo.sweep_stale_inflight_records(
-                self.settings.state_inflight_timeout_seconds
-            )
-            if swept:
-                logger.warning(
-                    "stale_inflight_records_recovered",
-                    count=len(swept),
-                    artwork_ids=swept[:10],
-                    timeout_seconds=self.settings.state_inflight_timeout_seconds,
+            if publish:
+                swept = await repo.sweep_stale_inflight_records(
+                    self.settings.state_inflight_timeout_seconds
                 )
-            removed["expired_reservations"] = await repo.purge_expired_reservations(
-                self.settings.state_reservation_ttl_seconds
-            )
+                if swept:
+                    logger.warning(
+                        "stale_inflight_records_recovered",
+                        count=len(swept),
+                        artwork_ids=swept[:10],
+                        timeout_seconds=self.settings.state_inflight_timeout_seconds,
+                    )
+                removed["expired_reservations"] = await repo.purge_expired_reservations(
+                    self.settings.state_reservation_ttl_seconds
+                )
             removed["old_dry_run_plans"] = await repo.purge_dry_run_plans(
                 self.settings.state_dry_run_retention_seconds
             )
             removed["old_runs"] = await repo.purge_run_history(
                 self.settings.state_run_retention_seconds
             )
-            removed["rejected_fingerprints"] = await repo.purge_rejected_fingerprints(
-                self.settings.state_fingerprint_retention_seconds
-            )
+            if publish:
+                removed["rejected_fingerprints"] = await repo.purge_rejected_fingerprints(
+                    self.settings.state_fingerprint_retention_seconds
+                )
         except Exception as e:
             logger.warning("state_housekeeping_failed", error=str(e))
         return removed
@@ -763,8 +793,16 @@ class PipelineRunner:
                 image_bytes=media_result.data,
             )
             self._count_publication_outcome(result)
-            if result.decision == PipelineDecision.PUBLISHED:
-                await self._remember_work_identity(artwork)
+            if result.decision in {
+                PipelineDecision.PUBLISHED,
+                PipelineDecision.PUBLISH_FAILED,
+                PipelineDecision.PUBLISH_AMBIGUOUS,
+            }:
+                # These signals were committed before the write, including for
+                # ambiguous outcomes. Later candidates must see them this run.
+                if perceptual_hash:
+                    self._known_perceptual_hashes.append((perceptual_hash, canonical_id))
+                self._remember_work_identity(artwork)
             return result
 
         except Exception as e:
@@ -788,6 +826,8 @@ class PipelineRunner:
         if summary is None:
             return
         match result.decision:
+            case PipelineDecision.ALREADY_PUBLISHED:
+                summary.duplicates_published += 1
             case PipelineDecision.PUBLISHED:
                 summary.published += 1
                 summary.pinterest_writes += 1
@@ -826,6 +866,15 @@ class PipelineRunner:
         - any other   → an in-flight record exists, so skip this run
         """
         canonical_id = artwork.canonical_id
+        if await self.state_repo.artwork_was_published(canonical_id):
+            summary.duplicates_published += 1
+            return PipelineItemResult(
+                canonical_id=canonical_id,
+                title=artwork.title,
+                decision=PipelineDecision.ALREADY_PUBLISHED,
+                reason=f"Artwork {canonical_id} is present in authoritative publication history.",
+                image_sha256=image_sha256,
+            )
         record = await self.state_repo.get_record(canonical_id)
 
         if record is not None and record.state == PublicationState.AMBIGUOUS:
@@ -874,7 +923,7 @@ class PipelineRunner:
             )
 
         existing_by_hash = await self.state_repo.check_image_hash(image_sha256)
-        if existing_by_hash:
+        if existing_by_hash and existing_by_hash.artwork_canonical_id != canonical_id:
             summary.duplicates_image_hash += 1
             return PipelineItemResult(
                 canonical_id=canonical_id,
@@ -926,18 +975,19 @@ class PipelineRunner:
             return None
 
         for known_key, known_identity in self._known_work_identities:
+            if self._work_identity_owner.get(known_key) == canonical_id:
+                continue
             if known_key == identity.key or is_same_work(identity, known_identity):
                 return self._work_identity_owner.get(known_key)
         return None
 
-    async def _remember_work_identity(self, artwork: Artwork) -> None:
-        """Record the artwork's cross-source identity for future duplicate checks."""
+    def _remember_work_identity(self, artwork: Artwork) -> None:
+        """Expose the already durable identity to later candidates in this run."""
         if not self.settings.cross_source_dedup_enabled:
             return
         identity = work_identity(artwork)
         if not identity.is_comparable:
             return
-        await self.state_repo.record_work_identity(identity.key, artwork.canonical_id, identity)
         self._known_work_identities.append((identity.key, identity))
         self._work_identity_owner.setdefault(identity.key, artwork.canonical_id)
 

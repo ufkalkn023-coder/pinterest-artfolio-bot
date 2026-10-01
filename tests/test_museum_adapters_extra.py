@@ -12,6 +12,7 @@ import pytest
 
 from pinterest_art_bot.config.settings import Settings
 from pinterest_art_bot.domain.artwork import Artwork
+from pinterest_art_bot.domain.rights import RightsStatus
 from pinterest_art_bot.museums.base import MuseumProvider
 from pinterest_art_bot.museums.cleveland.adapter import (
     CLEVELAND_BASE_URL,
@@ -19,6 +20,33 @@ from pinterest_art_bot.museums.cleveland.adapter import (
 )
 from pinterest_art_bot.museums.factory import build_registry, default_providers
 from pinterest_art_bot.museums.rijksmuseum.adapter import RijksmuseumProvider
+from pinterest_art_bot.rights.evaluator import RightsEvaluator
+
+
+@pytest.mark.parametrize(
+    "flag,license_text,expected",
+    [
+        (False, "CC0", RightsStatus.RESTRICTED),
+        (True, "Copyright. Permission required.", RightsStatus.COPYRIGHTED),
+        (None, "CC0", RightsStatus.CC0),
+    ],
+)
+async def test_cleveland_preserves_source_rights(flag, license_text, expected):
+    async with httpx.AsyncClient() as http:
+        artwork = ClevelandMuseumProvider(http)._translate(
+            {
+                "id": 1,
+                "title": "Rights",
+                "is_public_domain": flag,
+                "share_license_status": license_text,
+            }
+        )
+    assert artwork.public_domain is flag
+    assert artwork.license == license_text
+    result = RightsEvaluator().evaluate(artwork)
+    assert result.status == expected
+    assert result.is_publishable is (expected == RightsStatus.CC0)
+
 
 CLEVELAND_PAYLOAD = {
     "data": [

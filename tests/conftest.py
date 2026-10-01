@@ -9,6 +9,7 @@ from PIL import Image
 
 from pinterest_art_bot.domain.artwork import Artwork, ArtworkIdentity, ImageInfo
 from pinterest_art_bot.museums.base import DiscoveryPage
+from pinterest_art_bot.pipeline.lock import LockUnavailableError, ProcessLock
 
 
 def make_test_jpeg(width: int = 800, height: int = 800, color: str = "green") -> bytes:
@@ -183,3 +184,59 @@ def impressionist_artwork() -> Artwork:
             height=1500,
         ),
     )
+
+
+# ── Scheduler lock helpers ──────────────────────────────────────────────
+# Shared because three test modules need them and they must not drift.
+#
+# The lock file PERSISTS by design, so its existence proves nothing about
+# ownership. Acquiring it does. `acquire()` is non-blocking, so these assert
+# real mutual exclusion rather than a filesystem side effect.
+
+LOCK_WAIT_SECONDS = 10.0
+
+
+def assert_refused(lock) -> None:
+    """Assert `lock` is refused, with a hard bound on how long that may take.
+
+    Every contended acquisition must be non-blocking. An unbounded
+    `pytest.raises(LockUnavailableError)` would deadlock the suite instead of
+    failing it if `acquire()` ever regressed to a blocking flock, so the attempt
+    runs in a daemon thread with a join timeout.
+    """
+    import threading
+
+    outcome: list[str] = []
+
+    def attempt() -> None:
+        try:
+            lock.acquire()
+        except LockUnavailableError:
+            outcome.append("refused")
+        except BaseException as e:  # pragma: no cover - surfaced by the assert
+            outcome.append(f"wrong-error:{type(e).__name__}")
+        else:
+            lock.release()
+            outcome.append("acquired")
+
+    worker = threading.Thread(target=attempt, daemon=True)
+    worker.start()
+    worker.join(timeout=LOCK_WAIT_SECONDS)
+    if worker.is_alive():
+        pytest.fail(
+            "acquire() blocked: the lock is not non-blocking (regression to a blocking flock?)"
+        )
+    assert outcome == ["refused"], f"expected refusal, got {outcome}"
+
+
+def assert_lock_is_free(path) -> None:
+    """The lock is not held: another owner can take it immediately.
+
+    The lock file persists by design, so its absence proves nothing. A
+    successful acquisition is the real signal that a lock was released.
+    """
+    contender = ProcessLock(path)
+    contender.acquire()
+    assert contender.held is True
+    contender.release()
+    assert contender.held is False

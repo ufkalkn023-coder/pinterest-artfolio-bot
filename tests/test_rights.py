@@ -4,6 +4,8 @@ Core invariant: UNKNOWN rights → NOT publishable.
 Default policy is DENY.
 """
 
+import pytest
+
 from pinterest_art_bot.domain.artwork import Artwork, ArtworkIdentity
 from pinterest_art_bot.domain.rights import (
     AUTO_PUBLISHABLE_STATUSES,
@@ -16,6 +18,71 @@ from pinterest_art_bot.rights.evaluator import RightsEvaluator
 # A relaxed policy, to prove the evaluator is driven by configuration and not
 # by a hardcoded set. The default policy stays the strict one.
 RELAXED_POLICY = frozenset(PUBLISHABLE_STATUSES)
+
+
+@pytest.mark.parametrize("field", ["rights_text", "license"])
+@pytest.mark.parametrize("public_domain", [None, True])
+def test_no_known_copyright_remains_unknown(field, public_domain):
+    artwork = Artwork(
+        identity=ArtworkIdentity(source="test", source_object_id="nkc"),
+        title="Uncertain rights",
+        museum_name="Test",
+        public_domain=public_domain,
+        **{field: "No Known Copyright"},
+    )
+    result = RightsEvaluator().evaluate(artwork)
+    assert result.status == RightsStatus.UNKNOWN
+    assert not result.is_publishable
+    assert any(e.raw_value == "No Known Copyright" for e in result.evidence)
+
+
+@pytest.mark.parametrize(
+    "field,text",
+    [
+        (
+            "rights_text",
+            "Public domain artwork. Digital reproduction copyright Museum; permission required.",
+        ),
+        ("rights_text", "Not in the public domain; permission required."),
+        ("rights_text", "CC0. All rights reserved."),
+        ("license", "https://creativecommons.org/publicdomain/zero/1.0/ All rights reserved."),
+        ("license", "https://creativecommons.org/publicdomain/zero/1.0/ Permission required."),
+    ],
+)
+def test_restrictive_evidence_within_one_field_wins(field, text):
+    artwork = Artwork(
+        identity=ArtworkIdentity(source="test", source_object_id="mixed"),
+        title="Mixed rights",
+        museum_name="Test",
+        public_domain=True,
+        **{field: text},
+    )
+    assert not RightsEvaluator().evaluate(artwork).is_publishable
+
+
+@pytest.mark.parametrize(
+    "status", [RightsStatus.UNKNOWN, RightsStatus.RESTRICTED, RightsStatus.COPYRIGHTED]
+)
+def test_deny_statuses_cannot_be_enabled_by_policy(status):
+    artwork = Artwork(
+        identity=ArtworkIdentity(source="test", source_object_id="denied"),
+        title="Denied",
+        museum_name="Test",
+        rights_text="Permission required" if status != RightsStatus.UNKNOWN else None,
+        license="Copyright" if status == RightsStatus.COPYRIGHTED else None,
+    )
+    result = RightsEvaluator(auto_publishable=set(RightsStatus)).evaluate(artwork)
+    assert not result.is_publishable
+
+
+def test_bare_cc0_license_retains_status():
+    artwork = Artwork(
+        identity=ArtworkIdentity(source="test", source_object_id="cc0"),
+        title="CC0",
+        museum_name="Test",
+        license="CC0",
+    )
+    assert RightsEvaluator().evaluate(artwork).status == RightsStatus.CC0
 
 
 class TestRightsEvaluator:
@@ -108,8 +175,8 @@ class TestRightsEvaluator:
         assert result.is_publishable is False
         assert result.requires_review is True
 
-    def test_public_domain_flag_wins_over_cc_by_license(self):
-        """A public-domain flag must not be downgraded by a licence string."""
+    def test_public_domain_flag_preserves_cc_by_licence_obligations(self):
+        """A reproduction licence remains binding beside an artwork rights flag."""
         artwork = Artwork(
             identity=ArtworkIdentity(source="test", source_object_id="1"),
             title="Dual Signalled",
@@ -118,9 +185,10 @@ class TestRightsEvaluator:
             license="https://creativecommons.org/licenses/by/4.0/",
         )
         result = self.evaluator.evaluate(artwork)
-        assert result.status == RightsStatus.PUBLIC_DOMAIN
-        assert result.is_publishable is True
-        assert result.requires_review is False
+        assert result.status == RightsStatus.CC_BY
+        assert result.is_publishable is False
+        assert result.requires_review is True
+        assert result.requires_attribution is True
 
     def test_restriction_always_wins(self):
         artwork = Artwork(
@@ -165,3 +233,43 @@ class TestRightsEvaluator:
         )
         result = self.evaluator.evaluate(artwork)
         assert result.is_publishable is False
+
+
+class TestAttributionEvidenceConflicts:
+    @pytest.mark.parametrize("credit", [None, "Photo by Museum"])
+    @pytest.mark.parametrize(
+        "license_url,status",
+        [
+            ("https://creativecommons.org/licenses/by/4.0/", RightsStatus.CC_BY),
+            ("https://creativecommons.org/licenses/by-sa/4.0/", RightsStatus.CC_BY_SA),
+        ],
+    )
+    def test_public_domain_flag_cannot_erase_attribution_licence(self, credit, license_url, status):
+        art = Artwork(
+            identity=ArtworkIdentity(source="test", source_object_id="conflict"),
+            title="Conflicting reproduction rights",
+            museum_name="Museum",
+            public_domain=True,
+            license=license_url,
+            credit_line=credit,
+        )
+        result = RightsEvaluator().evaluate(art)
+        assert result.status == status
+        assert result.requires_attribution is True
+        assert result.is_publishable is False
+        relaxed = RightsEvaluator(auto_publishable=RELAXED_POLICY).evaluate(art)
+        assert relaxed.is_publishable is (credit is not None)
+        assert relaxed.requires_attribution is True
+
+    def test_share_alike_obligation_survives_a_weaker_licence(self):
+        art = Artwork(
+            identity=ArtworkIdentity(source="test", source_object_id="share-alike"),
+            title="Two licences",
+            museum_name="Museum",
+            license="https://creativecommons.org/licenses/by-sa/4.0/",
+            rights_text="Creative commons by",
+            credit_line="Museum",
+        )
+        result = RightsEvaluator(auto_publishable=RELAXED_POLICY).evaluate(art)
+        assert result.status == RightsStatus.CC_BY_SA
+        assert result.requires_attribution is True

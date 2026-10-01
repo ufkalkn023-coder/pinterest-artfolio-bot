@@ -19,16 +19,20 @@ Automated Pinterest art publishing system — museum ingestion, artwork intellig
 ## Quick start
 
 ```bash
-uv venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
+uv sync --locked --all-extras
+source .venv/bin/activate
 cp .env.example .env
 
 pinterest-art-bot status                    # inspect switches, museums, boards
 pinterest-art-bot ingest --limit 5         # dry-run: never writes to Pinterest
-pytest                                     # 345 tests
+uv run --locked pytest                     # live network tests deselected
 ```
 
-To go live, work through `preflight` — it reports blockers and what to do about
+Before enabling publishing, review [production prerequisites](docs/production-readiness.md).
+Pinterest's Create Pin endpoint is documented for user-created content; the curated
+museum-artwork use case needs confirmation from Pinterest before any production canary.
+
+Then work through `preflight` — it reports blockers and what to do about
 each, and never writes to Pinterest:
 
 ```bash
@@ -67,9 +71,16 @@ Two things this measured, both worth knowing before you enable publishing:
   artwork passed the rights gate. Yield is capped by the rule that only HIGH
   confidence auto-routes. Widening `classification/artists.py` is the fix; the
   0.8 bar is not.
-- **`artic` yields nothing from unblocked networks** because its image CDN
-  returns a Cloudflare challenge, so all 30 images failed validation. That is an
-  access problem, not a data problem — `preflight` reports it as such.
+- **The sampled `artic` image CDN returned a Cloudflare challenge on that
+  network.** This historical observation does not establish a global outage.
+  Repeat a bounded dry run from the deployment host before selecting a museum;
+  `preflight` separates API reachability, image validation and classification.
+
+A bounded read-only check on October 2, 2026 found Cleveland's API and images
+usable: 8 fetched, 8 rights approved, 8 valid images and 2 ready plans. ArtIC's
+API answered, but all 8 image requests returned HTTP 403; Met discovery/search
+returned HTTP 410 on this network. The default is now `cleveland`, based on this
+current sample. Recheck access and yield from the actual deployment host.
 
 ## Architecture
 
@@ -117,12 +128,17 @@ All production features are **OFF by default**:
 ### Rights policy
 
 Only `public_domain` and `cc0` may be published automatically. `open_access`,
-`cc_by`, and `cc_by_sa` are **permanently blocked** — reported as
-`rights_review_required`, with no override command. Widen (never silently
-narrow) with `RIGHTS_AUTO_PUBLISHABLE_STATUSES=["public_domain","cc0","cc_by"]`.
+`cc_by`, and `cc_by_sa` are **blocked by default** — reported as
+`rights_review_required` under the default policy, with no per-artwork override
+command. Any widening requires an explicit policy decision and configuration via
+`RIGHTS_AUTO_PUBLISHABLE_STATUSES`. Unknown and restrictive statuses cannot be
+configured for automatic publication. “No Known Copyright” remains unknown and
+denied, including beside a positive public-domain flag. Restrictive evidence wins;
+CC BY and share-alike obligations survive conflicting public-domain/CC0 flags.
 
-Every Pin discloses its licence (`License:` line, canonical URL for CC), and
-attribution-requiring statuses additionally carry the museum's credit line.
+Every Pin retains its complete licence disclosure (`License:` line, canonical URL
+for CC) and required credit. Copy is shortened around that block; a description
+limit too small for the disclosure fails closed before a write.
 
 Invalid combinations are rejected by `Settings` at construction time:
 - `PUBLISH_TO_PINTEREST=true` without a token → `ValidationError`
@@ -254,33 +270,40 @@ record stays `AMBIGUOUS` for manual review.
 
 ## State Storage
 
-`SqliteStateRepository` is the authoritative local store: WAL journaling,
-off-loop writes serialised behind a lock, crash tolerance, and retention for
+`SqliteStateRepository` is the authoritative local store: WAL journaling with
+FULL synchronization, off-loop writes serialized until their worker finishes
+(including cancellation), crash recovery, and retention for
 reservations, dry-run plans, run history, and media fingerprints.
 
-Retention is applied on **every** run, dry-run included, so a dry-run-only host
-still stays bounded. Media fingerprints are only purged for artworks that can
+Plan and run-history retention apply in every mode. Only publishing runs sweep
+stale publication records, prune reservations, and prune rejected fingerprints;
+dry runs leave authoritative publication and deduplication data untouched. Media fingerprints are only purged for artworks that can
 *never* publish (`rights_denied`, `rejected`) — a lost fingerprint on a
 published, failed, or ambiguous artwork would allow a double publish, so those
 are always kept.
 
-Business logic depends only on the `StateRepository` protocol, so a distributed
-backend can replace it.
+Deploy one publishing process on one persistent host with retained local state.
+Do not overlap the scheduler with manual publishing/retry commands. Stateless
+runners require a retained local volume; see [deployment requirements](docs/production-readiness.md).
+The scheduler lock file persists after release: never delete it while a scheduler
+can be running, and stop the old PID-lock scheduler before upgrading to this version.
 
 ## Development
 
 ```bash
-pytest                       # all tests (live network tests deselected)
-pytest -m live               # opt-in live museum API reads
-ruff check .
-ruff format --check .
-mypy
-pytest --cov=pinterest_art_bot --cov-fail-under=85   # the CI gate
+uv sync --locked --all-extras
+uv run --locked pytest -q              # live network tests deselected
+uv run --locked pytest -m live -v      # opt-in read-only museum checks
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv run --locked mypy
+uv run --locked pytest --cov=pinterest_art_bot --cov-fail-under=85
 ```
 
 Contract tests in `tests/test_contracts.py` assert adapter behaviour against
-payloads recorded from the real museum APIs (`tests/fixtures/*.json`), so an
-upstream schema change fails in CI instead of in production.
+payloads recorded from the real museum APIs (`tests/fixtures/*.json`) to detect
+adapter regressions. Live smoke tests run only when explicitly selected (or via
+manual CI dispatch); upstream drift requires live validation and deliberate fixture refresh.
 
 ## Project Structure
 
@@ -303,6 +326,10 @@ src/pinterest_art_bot/
 └── cli.py            # Command-line interface
 ```
 
+Python 3.12 and 3.13 are verified by CI; metadata requires Python >=3.12.
+Commit `uv.lock` changes deliberately and use `--locked` to prevent implicit resolution.
+
 ## License
 
-MIT
+Project metadata declares MIT. A root licence file still requires confirmation
+of the copyright holder; the placeholder Git author does not establish one.

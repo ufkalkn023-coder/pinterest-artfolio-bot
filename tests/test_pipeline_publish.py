@@ -1225,9 +1225,16 @@ class TestRunExclusivity:
 
 
 class TestHousekeeping:
-    """Retention runs on every invocation, not only when publishing."""
+    """Dry-run retention stays separate from authoritative state maintenance."""
 
-    async def test_housekeeping_runs_in_dry_run(self):
+    @pytest.mark.parametrize(
+        ("publish", "expected"),
+        [
+            (False, ["dry_run_plans", "runs"]),
+            (True, ["reservations", "dry_run_plans", "runs", "fingerprints"]),
+        ],
+    )
+    async def test_housekeeping_respects_run_mode(self, publish, expected):
         settings = publish_settings()
         repo = InMemoryStateRepository()
         calls: list[str] = []
@@ -1246,11 +1253,11 @@ class TestHousekeeping:
 
         runner = build_runner(settings, [monet()], StubPinterestClient(), repo)
         await runner.run(
-            DiscoveryRequest(museum="artic", limit=1, publish=False),
+            DiscoveryRequest(museum="artic", limit=1, publish=publish),
             http_client=image_client(),
         )
 
-        assert calls == ["reservations", "dry_run_plans", "runs", "fingerprints"]
+        assert calls == expected
 
     async def test_housekeeping_failure_does_not_break_a_run(self):
         settings = publish_settings()
@@ -1315,10 +1322,10 @@ def always(status: int, body: dict | None = None):
         if request.method == "POST":
             return httpx.Response(status, json=payload)
         if "/pins" in request.url.path:
-            return httpx.Response(200, json={"items": []})
+            return httpx.Response(200, json={"items": [], "bookmark": None})
         return httpx.Response(
             200,
-            json={"items": [{"id": "1", "name": "Impressionism"}]},
+            json={"items": [{"id": "1", "name": "Impressionism"}], "bookmark": None},
         )
 
     return handler
@@ -1398,7 +1405,9 @@ class TestServerErrorWritesAreAmbiguousEndToEnd:
             if request.method == "POST":
                 calls["n"] += 1
                 raise httpx.ReadTimeout("connection reset after send", request=request)
-            return httpx.Response(200, json={"items": [{"id": "1", "name": "Impressionism"}]})
+            return httpx.Response(
+                200, json={"items": [{"id": "1", "name": "Impressionism"}], "bookmark": None}
+            )
 
         runner, _ = http_publish_runner(settings, handler, repo)
         summary = await runner.run(
@@ -1456,7 +1465,9 @@ class TestServerErrorWritesAreAmbiguousEndToEnd:
                         "url": "https://www.pinterest.com/pin/555/",
                     },
                 )
-            return httpx.Response(200, json={"items": [{"id": "1", "name": "Impressionism"}]})
+            return httpx.Response(
+                200, json={"items": [{"id": "1", "name": "Impressionism"}], "bookmark": None}
+            )
 
         runner, calls = http_publish_runner(settings, handler, repo)
         summary = await runner.run(
