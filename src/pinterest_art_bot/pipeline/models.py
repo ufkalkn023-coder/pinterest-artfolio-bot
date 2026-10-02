@@ -57,6 +57,9 @@ class DiscoveryRequest(BaseModel):
 class PipelineDecision(StrEnum):
     """Deterministic terminal decision for an artwork in the pipeline."""
 
+    AI_SKIPPED = "ai_skipped"
+    NOT_SELECTED = "not_selected"
+    METADATA_INVALID = "metadata_invalid"
     READY = "ready"
     RIGHTS_DENIED = "rights_denied"
     RIGHTS_REVIEW_REQUIRED = "rights_review_required"
@@ -104,6 +107,9 @@ class DryRunPlan(BaseModel):
     publishable: bool = False
     dry_run: bool = True
     pin_metadata: PinMetadata | None = None
+    classification_evidence: list[dict[str, Any]] = Field(default_factory=list)
+    routing_reason: str | None = None
+    analysis_version: str | None = None
 
 
 class PipelineItemResult(BaseModel):
@@ -152,9 +158,13 @@ class PipelineRunSummary(BaseModel):
     publish_ambiguous: int = 0
     publish_failed: int = 0
     errors: int = 0
+    pinterest_write_attempts: int = 0
     pinterest_writes: int = 0  # always 0 in dry-run mode
     items: list[PipelineItemResult] = Field(default_factory=list)
     plans: list[DryRunPlan] = Field(default_factory=list)
+    scheduled_plans: list[dict[str, Any]] = Field(default_factory=list)
+    ai_skipped: int = 0
+    not_selected: int = 0
 
     def count_decision(self, decision: PipelineDecision) -> int:
         """How many items ended with the given decision."""

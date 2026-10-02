@@ -32,11 +32,27 @@ from pinterest_art_bot.domain.work_identity import WorkIdentity
 
 logger = structlog.get_logger()
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 T = TypeVar("T")
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS pin_attempts (day TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS last_pin_attempt (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1), attempted_at TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS ai_analyses (cache_key TEXT PRIMARY KEY, data_json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ai_usage (
+    day TEXT PRIMARY KEY, requests INTEGER NOT NULL, reserved_cost REAL NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+    usage_unknown INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS daily_planning (
+    day TEXT NOT NULL, artwork_id TEXT NOT NULL, data_json TEXT NOT NULL,
+    PRIMARY KEY(day, artwork_id));
+CREATE TABLE IF NOT EXISTS metric_snapshots (
+    snapshot_key TEXT PRIMARY KEY, artwork_id TEXT NOT NULL, data_json TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_metrics_artwork ON metric_snapshots (artwork_id);
+
 CREATE TABLE IF NOT EXISTS publications (
     artwork_canonical_id TEXT PRIMARY KEY,
     run_id TEXT,
@@ -291,6 +307,217 @@ class SqliteStateRepository:
                 if not worker.cancelled() and (error := worker.exception()) is not None:
                     logger.error("cancelled_state_operation_failed", error=str(error))
                 raise
+
+    async def get_ai_analysis(self, key: str) -> dict[str, Any] | None:
+        return await self._run(self._get_ai_sync, key)
+
+    def _get_ai_sync(self, key: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT data_json FROM ai_analyses WHERE cache_key=?", (key,)
+        ).fetchone()
+        return dict(json.loads(row[0])) if row else None
+
+    async def save_ai_analysis(self, key: str, data: dict[str, Any]) -> None:
+        await self._run(self._save_ai_sync, key, data)
+
+    def _save_ai_sync(self, key: str, data: dict[str, Any]) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO ai_analyses VALUES (?,?)", (key, json.dumps(data))
+            )
+
+    async def reserve_ai_budget(
+        self,
+        day: str,
+        request_limit: int,
+        cost_limit: float,
+        request_cost: float,
+        max_requests: int,
+    ) -> bool:
+        return await self._run(
+            self._reserve_ai_sync, day, request_limit, cost_limit, request_cost, max_requests
+        )
+
+    def _reserve_ai_sync(
+        self,
+        day: str,
+        request_limit: int,
+        cost_limit: float,
+        request_cost: float,
+        max_requests: int,
+    ) -> bool:
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO ai_usage(day,requests,reserved_cost) VALUES (?,0,0)", (day,)
+            )
+            row = self._conn.execute(
+                "SELECT requests,reserved_cost FROM ai_usage WHERE day=?", (day,)
+            ).fetchone()
+            if (
+                row[0] >= min(request_limit, max_requests)
+                or cost_limit <= 0
+                or row[1] + request_cost > cost_limit
+            ):
+                return False
+            self._conn.execute(
+                "UPDATE ai_usage SET requests=requests+1,reserved_cost=reserved_cost+? WHERE day=?",
+                (request_cost, day),
+            )
+            return True
+
+    async def record_ai_usage(
+        self, day: str, input_tokens: int | None, output_tokens: int | None
+    ) -> None:
+        await self._run(self._usage_sync, day, input_tokens, output_tokens)
+
+    def _usage_sync(self, day: str, input_tokens: int | None, output_tokens: int | None) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE ai_usage SET input_tokens=input_tokens+?,"
+                "output_tokens=output_tokens+?,usage_unknown=MAX(usage_unknown,?) WHERE day=?",
+                (
+                    input_tokens or 0,
+                    output_tokens or 0,
+                    int(input_tokens is None or output_tokens is None),
+                    day,
+                ),
+            )
+
+    async def ai_usage(self, day: str) -> dict[str, Any]:
+        return await self._run(self._ai_usage_sync, day)
+
+    def _ai_usage_sync(self, day: str) -> dict[str, Any]:
+        row = self._conn.execute("SELECT * FROM ai_usage WHERE day=?", (day,)).fetchone()
+        return dict(row) if row else {}
+
+    async def daily_plans(self, day: str) -> list[dict[str, Any]]:
+        return await self._run(self._daily_plans_sync, day)
+
+    def _daily_plans_sync(self, day: str) -> list[dict[str, Any]]:
+        return [
+            dict(json.loads(row[0]))
+            for row in self._conn.execute(
+                "SELECT data_json FROM daily_planning WHERE day=? ORDER BY artwork_id", (day,)
+            )
+        ]
+
+    async def reserve_daily_plan(
+        self, day: str, data: dict[str, Any], daily_limit: int, board_limit: int, artist_limit: int
+    ) -> bool:
+        return await self._run(
+            self._reserve_plan_sync, day, data, daily_limit, board_limit, artist_limit
+        )
+
+    def _reserve_plan_sync(
+        self, day: str, data: dict[str, Any], daily_limit: int, board_limit: int, artist_limit: int
+    ) -> bool:
+        from pinterest_art_bot.state.planning import plan_fits
+
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if not plan_fits(
+                self._daily_plans_sync(day), data, daily_limit, board_limit, artist_limit
+            ):
+                return False
+            self._conn.execute(
+                "INSERT INTO daily_planning VALUES (?,?,?)",
+                (day, data["plan"]["artwork_id"], json.dumps(data)),
+            )
+            return True
+
+    async def save_metric_snapshot(self, key: str, data: dict[str, Any]) -> None:
+        await self._run(self._save_metric_sync, key, data)
+
+    def _save_metric_sync(self, key: str, data: dict[str, Any]) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO metric_snapshots VALUES (?,?,?)",
+                (key, data["artwork_id"], json.dumps(data)),
+            )
+
+    async def metric_snapshots(self, artwork_id: str) -> list[dict[str, Any]]:
+        return await self._run(self._metric_sync, artwork_id)
+
+    def _metric_sync(self, artwork_id: str) -> list[dict[str, Any]]:
+        return [
+            dict(json.loads(row[0]))
+            for row in self._conn.execute(
+                "SELECT data_json FROM metric_snapshots WHERE artwork_id=?", (artwork_id,)
+            )
+        ]
+
+    async def reserve_pin_attempt(
+        self, now: datetime, daily_limit: int, min_spacing_seconds: int
+    ) -> bool:
+        return await self._run(self._pin_attempt_sync, now, daily_limit, min_spacing_seconds)
+
+    def _pin_attempt_sync(self, now: datetime, daily_limit: int, min_spacing_seconds: int) -> bool:
+        now_utc = now.astimezone(UTC)
+        day = now_utc.date().isoformat()
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT attempted_at FROM last_pin_attempt WHERE singleton=1"
+            ).fetchone()
+            if row is None:
+                baseline_attempt = self._latest_published_timestamp_sync()
+                if baseline_attempt is not None:
+                    self._conn.execute(
+                        "INSERT INTO last_pin_attempt VALUES (1,?)",
+                        (baseline_attempt.isoformat(),),
+                    )
+            if (
+                self._conn.execute("SELECT 1 FROM pin_attempts WHERE day=?", (day,)).fetchone()
+                is None
+            ):
+                published_today = self._published_count_for_day_sync(day)
+                self._conn.execute("INSERT INTO pin_attempts VALUES (?,?)", (day, published_today))
+            count = self._pin_attempt_count_sync(day)
+            if count >= daily_limit:
+                return False
+            row = self._conn.execute(
+                "SELECT attempted_at FROM last_pin_attempt WHERE singleton=1"
+            ).fetchone()
+            if (
+                row
+                and (now_utc - datetime.fromisoformat(row[0]).astimezone(UTC)).total_seconds()
+                < min_spacing_seconds
+            ):
+                return False
+            self._conn.execute(
+                "INSERT INTO pin_attempts VALUES (?,1) ON CONFLICT(day) "
+                "DO UPDATE SET attempts=attempts+1",
+                (day,),
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO last_pin_attempt VALUES (1,?)", (now_utc.isoformat(),)
+            )
+            return True
+
+    def _published_count_for_day_sync(self, day: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM publications "
+            "WHERE state=? AND published_at IS NOT NULL AND date(published_at)=?",
+            (PublicationState.PUBLISHED.value, day),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def _latest_published_timestamp_sync(self) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT published_at FROM publications "
+            "WHERE state=? AND published_at IS NOT NULL "
+            "ORDER BY julianday(published_at) DESC LIMIT 1",
+            (PublicationState.PUBLISHED.value,),
+        ).fetchone()
+        return datetime.fromisoformat(row[0]).astimezone(UTC) if row else None
+
+    async def pin_attempt_count(self, day: str) -> int:
+        return await self._run(self._pin_attempt_count_sync, day)
+
+    def _pin_attempt_count_sync(self, day: str) -> int:
+        row = self._conn.execute("SELECT attempts FROM pin_attempts WHERE day=?", (day,)).fetchone()
+        return int(row[0]) if row else 0
 
     # ── Synchronous implementations ─────────────────────────────────
     def _get_record_sync(self, artwork_id: str) -> PublicationRecord | None:

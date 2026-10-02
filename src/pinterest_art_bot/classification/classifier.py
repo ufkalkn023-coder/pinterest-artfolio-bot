@@ -25,6 +25,7 @@ import structlog
 
 from pinterest_art_bot.classification.aliases import normalize_movement
 from pinterest_art_bot.classification.artists import lookup_artist_movements
+from pinterest_art_bot.classification.consistency import classification_conflict
 from pinterest_art_bot.domain.artwork import Artwork
 from pinterest_art_bot.domain.movement import (
     ArtMovement,
@@ -75,6 +76,22 @@ class MovementClassifier:
 
         # ── Priority 3: Date range heuristics ──────────────────────
         self._examine_date_range(artwork, evidence)
+
+        # Date metadata can reject an implausible classification, but it cannot
+        # supply a movement on its own.
+        scores: dict[ArtMovement, float] = defaultdict(float)
+        for item in evidence:
+            if item.evidence_type != EvidenceType.DATE_RANGE_HEURISTIC:
+                scores[item.normalized_to] += item.weight
+        candidate = max(scores, key=lambda item: scores[item]) if scores else None
+        conflict = classification_conflict(artwork, candidate)
+        if conflict:
+            logger.info("classification_held", artwork_id=artwork.canonical_id, reason=conflict)
+            return MovementClassification(
+                evidence=evidence,
+                raw_values=raw_values,
+                reason=f"Classification held: {conflict}",
+            )
 
         # ── Aggregate evidence into classification ─────────────────
         return self._aggregate(artwork, evidence, raw_values)
@@ -146,9 +163,12 @@ class MovementClassifier:
                 )
 
         # Check tags
+        seen_tags: set[str] = set()
         for tag in artwork.tags:
             movement = normalize_movement(tag)
-            if movement:
+            normalized_tag = tag.strip().casefold()
+            if movement and normalized_tag not in seen_tags:
+                seen_tags.add(normalized_tag)
                 raw_values.append(tag)
                 evidence.append(
                     ClassificationEvidence(
@@ -291,6 +311,15 @@ class MovementClassifier:
             ev.evidence_type for ev in evidence if ev.normalized_to == primary
         }
         is_date_only = primary_evidence_types == {EvidenceType.DATE_RANGE_HEURISTIC}
+        has_strong_evidence = bool(
+            primary_evidence_types
+            & {
+                EvidenceType.MUSEUM_MOVEMENT_FIELD,
+                EvidenceType.MUSEUM_STYLE_FIELD,
+                EvidenceType.MUSEUM_PERIOD_FIELD,
+                EvidenceType.CANONICAL_ARTIST_MAPPING,
+            }
+        )
 
         if is_date_only:
             # INVARIANT: Date range heuristics alone can NEVER produce HIGH or MEDIUM confidence.
@@ -302,7 +331,11 @@ class MovementClassifier:
                 else ConfidenceLevel.NONE
             )
         elif confidence >= self._auto_threshold:
-            level = ConfidenceLevel.HIGH
+            if has_strong_evidence:
+                level = ConfidenceLevel.HIGH
+            else:
+                confidence = min(confidence, 0.79)
+                level = ConfidenceLevel.MEDIUM
         elif confidence >= MEDIUM_CONFIDENCE_THRESHOLD:
             level = ConfidenceLevel.MEDIUM
         elif confidence >= self._minimum_threshold:

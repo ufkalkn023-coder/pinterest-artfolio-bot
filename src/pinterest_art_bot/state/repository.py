@@ -193,6 +193,32 @@ class StateRepository(Protocol):
         """Persist a discovery cursor so successive runs explore new ground."""
         ...
 
+    async def get_ai_analysis(self, key: str) -> dict[str, Any] | None: ...
+    async def save_ai_analysis(self, key: str, data: dict[str, Any]) -> None: ...
+    async def reserve_ai_budget(
+        self,
+        day: str,
+        request_limit: int,
+        cost_limit: float,
+        request_cost: float,
+        max_requests: int,
+    ) -> bool: ...
+    async def record_ai_usage(
+        self, day: str, input_tokens: int | None, output_tokens: int | None
+    ) -> None: ...
+    async def ai_usage(self, day: str) -> dict[str, Any]: ...
+    async def daily_plans(self, day: str) -> list[dict[str, Any]]: ...
+    async def reserve_daily_plan(
+        self, day: str, data: dict[str, Any], daily_limit: int, board_limit: int, artist_limit: int
+    ) -> bool: ...
+    async def save_metric_snapshot(self, key: str, data: dict[str, Any]) -> None: ...
+    async def metric_snapshots(self, artwork_id: str) -> list[dict[str, Any]]: ...
+
+    async def reserve_pin_attempt(
+        self, now: datetime, daily_limit: int, min_spacing_seconds: int
+    ) -> bool: ...
+    async def pin_attempt_count(self, day: str) -> int: ...
+
 
 class InMemoryStateRepository:
     """In-memory state repository for development and testing.
@@ -208,6 +234,13 @@ class InMemoryStateRepository:
         self._dry_run_plans: dict[str, dict[str, Any]] = {}
         self._cursors: dict[str, int] = {}
         self._work_identities: dict[str, tuple[str, WorkIdentity]] = {}  # key → (id, identity)
+        self._pin_attempts: dict[str, int] = {}
+        self._pin_attempt_days_initialized: set[str] = set()
+        self._last_pin_attempt: datetime | None = None
+        self._ai_cache: dict[str, dict[str, Any]] = {}
+        self._ai_usage: dict[str, dict[str, Any]] = {}
+        self._daily_plans: dict[str, list[dict[str, Any]]] = {}
+        self._metrics: dict[str, dict[str, Any]] = {}
         self._runs: dict[str, dict[str, Any]] = {}  # run_id → summary
 
     async def get_record(self, artwork_id: str) -> PublicationRecord | None:
@@ -384,6 +417,97 @@ class InMemoryStateRepository:
 
     async def set_cursor(self, name: str, value: int) -> None:
         self._cursors[name] = value
+
+    async def get_ai_analysis(self, key: str) -> dict[str, Any] | None:
+        return self._ai_cache.get(key)
+
+    async def save_ai_analysis(self, key: str, data: dict[str, Any]) -> None:
+        self._ai_cache[key] = data
+
+    async def reserve_ai_budget(
+        self,
+        day: str,
+        request_limit: int,
+        cost_limit: float,
+        request_cost: float,
+        max_requests: int,
+    ) -> bool:
+        usage = self._ai_usage.setdefault(
+            day, {"requests": 0, "reserved_cost": 0.0, "input_tokens": 0, "output_tokens": 0}
+        )
+        if usage["requests"] >= min(request_limit, max_requests):
+            return False
+        if cost_limit <= 0 or usage["reserved_cost"] + request_cost > cost_limit:
+            return False
+        usage["requests"] += 1
+        usage["reserved_cost"] += request_cost
+        return True
+
+    async def record_ai_usage(
+        self, day: str, input_tokens: int | None, output_tokens: int | None
+    ) -> None:
+        usage = self._ai_usage[day]
+        usage["input_tokens"] += input_tokens or 0
+        usage["output_tokens"] += output_tokens or 0
+        if input_tokens is None or output_tokens is None:
+            usage["usage_unknown"] = True
+
+    async def ai_usage(self, day: str) -> dict[str, Any]:
+        return dict(self._ai_usage.get(day, {}))
+
+    async def daily_plans(self, day: str) -> list[dict[str, Any]]:
+        return list(self._daily_plans.get(day, []))
+
+    async def reserve_daily_plan(
+        self, day: str, data: dict[str, Any], daily_limit: int, board_limit: int, artist_limit: int
+    ) -> bool:
+        from pinterest_art_bot.state.planning import plan_fits
+
+        plans = self._daily_plans.setdefault(day, [])
+        if not plan_fits(plans, data, daily_limit, board_limit, artist_limit):
+            return False
+        plans.append(data)
+        return True
+
+    async def save_metric_snapshot(self, key: str, data: dict[str, Any]) -> None:
+        self._metrics[key] = data
+
+    async def metric_snapshots(self, artwork_id: str) -> list[dict[str, Any]]:
+        return [data for data in self._metrics.values() if data["artwork_id"] == artwork_id]
+
+    async def reserve_pin_attempt(
+        self, now: datetime, daily_limit: int, min_spacing_seconds: int
+    ) -> bool:
+        now_utc = now.astimezone(UTC)
+        day = now_utc.date().isoformat()
+        if day not in self._pin_attempt_days_initialized:
+            self._pin_attempts[day] = sum(
+                record.state == PublicationState.PUBLISHED
+                and record.published_at is not None
+                and record.published_at.astimezone(UTC).date().isoformat() == day
+                for record in self._records.values()
+            )
+            self._pin_attempt_days_initialized.add(day)
+        if self._last_pin_attempt is None:
+            published_times = [
+                record.published_at.astimezone(UTC)
+                for record in self._records.values()
+                if record.state == PublicationState.PUBLISHED and record.published_at is not None
+            ]
+            self._last_pin_attempt = max(published_times, default=None)
+        if self._pin_attempts.get(day, 0) >= daily_limit:
+            return False
+        if (
+            self._last_pin_attempt is not None
+            and (now_utc - self._last_pin_attempt).total_seconds() < min_spacing_seconds
+        ):
+            return False
+        self._pin_attempts[day] = self._pin_attempts.get(day, 0) + 1
+        self._last_pin_attempt = now_utc
+        return True
+
+    async def pin_attempt_count(self, day: str) -> int:
+        return self._pin_attempts.get(day, 0)
 
     def close(self) -> None:
         """No-op: nothing to release."""

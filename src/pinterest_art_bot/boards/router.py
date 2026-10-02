@@ -91,7 +91,21 @@ class BoardRouter:
                 routed=False,
                 status=RoutingStatus.ROUTING_HELD,
                 is_held=True,
-                reason="Artwork is unclassified. Routing held for review.",
+                reason="Artwork is unclassified. Skipped without operator review.",
+                movement=movement,
+                confidence_level=classification.confidence_level,
+            )
+
+        if (
+            classification.confidence_level == ConfidenceLevel.HIGH
+            and classification.confidence < 0.8
+        ):
+            return RoutingResult(
+                target=None,
+                routed=False,
+                status=RoutingStatus.ROUTING_HELD,
+                is_held=True,
+                reason="Numeric confidence is below HIGH; skipped",
                 movement=movement,
                 confidence_level=classification.confidence_level,
             )
@@ -111,7 +125,7 @@ class BoardRouter:
                 is_held=True,
                 reason=(
                     f"Confidence too low ({classification.confidence:.2f})"
-                    f" for movement {movement.value}. Routing held for review."
+                    f" for movement {movement.value}. Skipped without operator review."
                 ),
                 movement=movement,
                 confidence_level=classification.confidence_level,
@@ -123,7 +137,7 @@ class BoardRouter:
                 routed=False,
                 status=RoutingStatus.ROUTING_HELD,
                 is_held=True,
-                reason="No classification confidence. Routing held for review.",
+                reason="No classification confidence. Skipped without operator review.",
                 movement=movement,
                 confidence_level=classification.confidence_level,
             )
@@ -143,7 +157,8 @@ class BoardRouter:
                 reason=(
                     f"Medium confidence ({classification.confidence:.2f})"
                     f" for {movement.value}."
-                    " Auto-routing not enabled for medium confidence. Routing held for review."
+                    " Auto-routing not enabled for medium confidence."
+                    " Skipped without operator review."
                 ),
                 movement=movement,
                 confidence_level=classification.confidence_level,

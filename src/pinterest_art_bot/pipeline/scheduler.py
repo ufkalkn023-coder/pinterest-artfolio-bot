@@ -144,7 +144,11 @@ class Scheduler:
         """Execute one scheduled pipeline iteration with full error isolation."""
         request = DiscoveryRequest(
             museum=self._museum,
-            limit=self._settings.default_museum_limit,
+            limit=(
+                self._settings.curation_candidate_pool_limit
+                if self._settings.ai_curation_enabled
+                else self._settings.default_museum_limit
+            ),
             publish=self._settings.can_publish,
             max_pages=self._settings.pipeline_max_pages,
         )
@@ -162,16 +166,17 @@ class Scheduler:
                 pinterest_writes=0,
             )
 
-        # Reconcile before the next iteration so ambiguous writes never accumulate.
+        # Stop before another iteration when any write outcome is uncertain.
         if summary.publish_ambiguous:
             logger.warning(
                 "scheduled_run_has_ambiguous_writes",
                 iteration=iteration,
                 ambiguous=summary.publish_ambiguous,
                 published=summary.published,
-                action="reconciling automatically",
+                action="stopping for explicit reconciliation",
             )
-            await self._reconcile()
+            self.request_stop()
+            logger.warning("scheduler_stopped_for_ambiguous_write")
 
         return ScheduledRunResult(
             iteration=iteration,

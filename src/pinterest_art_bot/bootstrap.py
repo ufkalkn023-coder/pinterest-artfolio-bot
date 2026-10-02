@@ -14,6 +14,8 @@ from pathlib import Path
 
 import structlog
 
+from pinterest_art_bot.ai.provider import ChatCompletionsProvider
+from pinterest_art_bot.ai.service import AnalysisService
 from pinterest_art_bot.boards.config import BoardsConfiguration, load_boards_config
 from pinterest_art_bot.boards.router import BoardRouter
 from pinterest_art_bot.classification.classifier import MovementClassifier
@@ -98,6 +100,21 @@ def build_application(
     state_repo = create_state_repository(config, in_memory=in_memory_state)
     pinterest_client = build_pinterest_client(config)
 
+    analysis_service: AnalysisService | None = None
+    if config.ai_curation_enabled and config.ai_api_key.strip() and config.ai_model.strip():
+        provider = ChatCompletionsProvider(
+            base_url=config.ai_base_url,
+            api_key=config.ai_api_key,
+            model=config.ai_model,
+            timeout_seconds=config.ai_timeout_seconds,
+            max_output_tokens=config.ai_max_output_tokens,
+        )
+        analysis_service = AnalysisService(provider, state_repo, config, boards_config)
+    if config.can_publish and not config.ai_curation_enabled:
+        raise ValueError(
+            "Autonomous publishing requires AI_CURATION_ENABLED and visual safety analysis"
+        )
+
     media_validator = MediaValidator(MediaRequirements.from_settings(config))
     image_preparer = (
         ImagePreparer(
@@ -133,6 +150,7 @@ def build_application(
     )
 
     runner = PipelineRunner(
+        analysis_service=analysis_service,
         registry=registry,
         rights_evaluator=rights_evaluator,
         media_validator=media_validator,

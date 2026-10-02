@@ -23,18 +23,34 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import structlog
 
+from pinterest_art_bot.ai.models import ANALYSIS_VERSION, AnalysisRequest, ArtworkAnalysis
+from pinterest_art_bot.ai.service import AnalysisService, AnalysisSkippedError
 from pinterest_art_bot.boards.config import BoardsConfiguration, default_boards_config
 from pinterest_art_bot.boards.router import BoardRouter, RoutingStatus
 from pinterest_art_bot.classification.classifier import MovementClassifier
+from pinterest_art_bot.classification.consistency import classification_conflict
 from pinterest_art_bot.config.settings import Settings, build_settings
 from pinterest_art_bot.curation.eligibility import EligibilityEvaluator
+from pinterest_art_bot.curation.planning import (
+    DailyPlanner,
+    PlanningPolicy,
+    RankedCandidate,
+    ScheduledPlan,
+)
+from pinterest_art_bot.curation.safety import source_safety_risk
 from pinterest_art_bot.domain.artwork import Artwork
-from pinterest_art_bot.domain.movement import ConfidenceLevel, MovementClassification
+from pinterest_art_bot.domain.movement import (
+    ClassificationEvidence,
+    ConfidenceLevel,
+    EvidenceType,
+    MovementClassification,
+)
+from pinterest_art_bot.domain.normalization import normalize_person_name
 from pinterest_art_bot.domain.publication import (
     RETRYABLE_PUBLICATION_STATES,
     BoardTarget,
@@ -90,6 +106,7 @@ class PipelineRunner:
         rights_evaluator: RightsEvaluator | None = None,
         media_validator: MediaValidator | None = None,
         classifier: MovementClassifier | None = None,
+        analysis_service: AnalysisService | None = None,
         router: BoardRouter | None = None,
         boards_config: BoardsConfiguration | None = None,
         curator: EligibilityEvaluator | None = None,
@@ -105,6 +122,7 @@ class PipelineRunner:
             auto_publishable=self.settings.auto_publishable_rights_statuses,
         )
         self.media_validator = media_validator or MediaValidator()
+        self.analysis_service = analysis_service
         self.classifier = classifier or MovementClassifier(
             auto_threshold=self.settings.movement_confidence_auto_threshold,
             minimum_threshold=self.settings.movement_confidence_minimum,
@@ -148,6 +166,13 @@ class PipelineRunner:
                 per_board_daily_limit=self.settings.max_pins_per_board_per_day,
                 preparer=self.image_preparer,
                 cross_source_dedup_enabled=self.settings.cross_source_dedup_enabled,
+                daily_write_limit=self.settings.pinterest_max_pins_per_day,
+                require_inspected_bytes=self.settings.ai_curation_enabled,
+                min_spacing_seconds=(
+                    self.settings.curation_min_spacing_seconds
+                    if self.settings.ai_curation_enabled
+                    else 0
+                ),
             )
             if pinterest_client is not None
             else None
@@ -162,6 +187,7 @@ class PipelineRunner:
         self._work_identity_owner: dict[str, str] = {}
         self._active_summary: PipelineRunSummary | None = None
         self._remote_board_ids: dict[str, str] = {}
+        self._candidate_hashes: set[str] = set()
 
     # ── Entry point ──────────────────────────────────────────────────
     async def run(
@@ -190,6 +216,14 @@ class PipelineRunner:
                 "Publishing was requested but PUBLISH_TO_PINTEREST is not enabled "
                 "(or PINTEREST_ACCESS_TOKEN is missing)."
             )
+        if (
+            publish
+            and self.settings.ai_curation_enabled
+            and (self.image_preparer is None or self.image_preparer.mode != MediaMode.BASE64)
+        ):
+            raise ProductionWriteDisabledError(
+                "AI-curated publishing requires inspected bytes in base64 mode"
+            )
         if publish and self.pinterest_client is None:
             raise ValueError("Publishing requires a Pinterest client; none was provided.")
 
@@ -203,6 +237,7 @@ class PipelineRunner:
             self._known_work_identities.append((work_key, identity))
             self._work_identity_owner.setdefault(work_key, artwork_id)
         self._remote_board_ids = {}
+        self._candidate_hashes = set()
 
         logger.info(
             "pipeline_run_started",
@@ -246,6 +281,35 @@ class PipelineRunner:
             raise
 
         candidates = discovery.artworks
+        if publish and self.settings.ai_curation_enabled:
+            now = datetime.now(UTC)
+            queued = await self.state_repo.daily_plans(now.date().isoformat())
+            refreshed: list[Artwork] = []
+            for row in sorted(queued, key=lambda value: value["scheduled_at"]):
+                due_at = datetime.fromisoformat(row["scheduled_at"])
+                if (
+                    not 0
+                    <= (now - due_at).total_seconds()
+                    < self.settings.curation_min_spacing_seconds
+                ):
+                    continue
+                saved_id = row["plan"]["artwork_id"]
+                source, _, object_id = saved_id.partition(":")
+                if source != request.museum or await self.state_repo.artwork_was_published(
+                    saved_id
+                ):
+                    continue
+                fresh = await provider.get_artwork(object_id)
+                if fresh is not None:
+                    refreshed.append(fresh)
+                if len(refreshed) >= min(
+                    request.limit, self.settings.curation_candidate_pool_limit
+                ):
+                    break
+            candidates = self._deduplicate_candidates(refreshed + candidates)[: request.limit]
+        curated = self.settings.ai_curation_enabled
+        if curated:
+            candidates = candidates[: self.settings.curation_candidate_pool_limit]
         # An exhausted listing wraps back to the start of the collection.
         await self.state_repo.set_cursor(cursor_name, discovery.next_offset or 0)
 
@@ -267,6 +331,10 @@ class PipelineRunner:
         pin_budget = 0
         if publish:
             pin_budget = await self._resolve_pin_budget()
+            if self.settings.ai_curation_enabled and await self.state_repo.count_records_by_state(
+                PublicationState.AMBIGUOUS
+            ):
+                pin_budget = 0
             await self._load_board_activity()
             await self._load_remote_board_ids()
             logger.info(
@@ -292,7 +360,9 @@ class PipelineRunner:
         # Duplicate checks and the corresponding write form one ordered unit.
         # Reservations only protect a canonical ID; different catalogue IDs can
         # describe the same image or work. Dry-run processing remains concurrent.
-        semaphore = asyncio.Semaphore(1 if publish else self.settings.pipeline_max_concurrency)
+        semaphore = asyncio.Semaphore(
+            1 if publish or curated else self.settings.pipeline_max_concurrency
+        )
         publish_processing_failed = False
 
         async def process(artwork: Artwork) -> PipelineItemResult:
@@ -315,7 +385,7 @@ class PipelineRunner:
                         run_id=run_id,
                         summary=summary,
                         http_client=client,
-                        publish=publish,
+                        publish=publish and not curated,
                         pin_budget=pin_budget,
                     )
                 except BaseException:
@@ -325,7 +395,10 @@ class PipelineRunner:
                     if publish:
                         publish_processing_failed = True
                     raise
-                if publish and result.decision == PipelineDecision.ERROR:
+                if publish and result.decision in {
+                    PipelineDecision.ERROR,
+                    PipelineDecision.PUBLISH_AMBIGUOUS,
+                }:
                     publish_processing_failed = True
                 return result
 
@@ -334,8 +407,12 @@ class PipelineRunner:
                 *(process(artwork) for artwork in candidates),
                 return_exceptions=True,
             )
-        finally:
+        except BaseException:
             if owns_http:
+                await client.aclose()
+            raise
+        finally:
+            if owns_http and not curated:
                 await client.aclose()
 
         for artwork, result in zip(candidates, results, strict=True):
@@ -359,6 +436,21 @@ class PipelineRunner:
             if item.plan:
                 summary.plans.append(item.plan)
 
+        if curated:
+            try:
+                await self._select_curated(
+                    summary,
+                    candidates,
+                    publish=publish,
+                    pin_budget=pin_budget,
+                    run_id=run_id,
+                    http_client=client,
+                )
+            finally:
+                if owns_http:
+                    await client.aclose()
+        if self.publisher is not None:
+            summary.pinterest_write_attempts = self.publisher.write_calls_this_run
         await self._record_run(run_id, request, summary, started_at, error=None)
 
         logger.info(
@@ -374,6 +466,162 @@ class PipelineRunner:
         )
 
         return summary
+
+    async def _select_curated(
+        self,
+        summary: PipelineRunSummary,
+        artworks: list[Artwork],
+        *,
+        publish: bool,
+        pin_budget: int,
+        run_id: str,
+        http_client: httpx.AsyncClient,
+    ) -> None:
+        """Rank the full eligible pool before reserving daily slots or writing.
+
+        A live run can use only the current opportunity. Missed opportunities
+        expire; no catch-up burst is possible. Existing due plans are re-gated
+        against freshly discovered source metadata and validated image bytes.
+        """
+        now = datetime.now(UTC)
+        day = now.date().isoformat()
+        saved = await self.state_repo.daily_plans(day)
+        existing = [
+            ScheduledPlan.model_validate({k: v for k, v in row.items() if k != "artist_key"})
+            for row in saved
+        ]
+        by_id = {item.canonical_id: item for item in summary.items if item.plan}
+        ranked = [
+            RankedCandidate(
+                plan=item.plan,
+                score=item.raw_details.get("score", 0),
+                artist_key=item.raw_details.get("artist_key", "unknown"),
+                image_perceptual_hash=(
+                    item.raw_details.get("perceptual_hash")
+                    if self.settings.perceptual_hash_enabled
+                    else None
+                ),
+            )
+            for item in by_id.values()
+            if item.plan
+        ]
+        policy = PlanningPolicy(
+            daily_target=self.settings.curation_daily_target,
+            per_run_limit=self.settings.curation_per_run_limit,
+            candidate_pool_limit=self.settings.curation_candidate_pool_limit,
+            max_per_board=self.settings.curation_max_per_board,
+            max_per_artist=self.settings.curation_max_per_artist,
+            min_spacing_seconds=self.settings.curation_min_spacing_seconds,
+        )
+        # Planned writes already present in history count once, not twice.
+        since = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        published = await self.state_repo.count_published_since(since)
+        stored_published = sum(
+            [await self.state_repo.artwork_was_published(item.plan.artwork_id) for item in existing]
+        )
+        artist_counts: dict[str, int] = {}
+        for row in saved:
+            key = row["artist_key"]
+            artist_counts[key] = artist_counts.get(key, 0) + 1
+        board_counts = await self.state_repo.count_published_per_board_since(since)
+        for item in existing:
+            if await self.state_repo.artwork_was_published(item.plan.artwork_id):
+                key = item.plan.board_key
+                board_counts[key] = max(0, board_counts.get(key, 0) - 1)
+        planning_now = now
+        if publish and policy.daily_target:
+            step = 86400 / policy.daily_target
+            elapsed = (now - since).total_seconds()
+            slot = since + timedelta(seconds=int(elapsed // step) * step)
+            planning_now = slot
+        selected = (
+            DailyPlanner(policy)
+            .select(
+                ranked,
+                now=planning_now,
+                existing=existing,
+                daily_write_limit=self.settings.pinterest_max_pins_per_day,
+                published_today=max(0, published - stored_published),
+                board_counts=board_counts,
+                artist_counts=artist_counts,
+                include_current=publish,
+            )
+            .selected
+        )
+        admitted: list[ScheduledPlan] = []
+        for chosen in selected:
+            data = chosen.model_dump(mode="json")
+            data["artist_key"] = by_id[chosen.plan.artwork_id].raw_details.get(
+                "artist_key", "unknown"
+            )
+            if await self.state_repo.reserve_daily_plan(
+                day,
+                data,
+                min(policy.daily_target, self.settings.pinterest_max_pins_per_day)
+                - max(0, published - stored_published),
+                policy.max_per_board,
+                policy.max_per_artist,
+            ):
+                admitted.append(chosen)
+        summary.scheduled_plans = [item.model_dump(mode="json") for item in admitted]
+        summary.plans = [item.plan for item in admitted]
+        summary.ready_dry_run_plans = len(admitted)
+        chosen_ids = {item.plan.artwork_id for item in admitted}
+        if publish:
+            # One opportunity, even if per-run budget permits more. Require
+            # revalidated candidates from this pool; changed hashes are skipped.
+            due = [
+                item
+                for item in existing + admitted
+                if 0 <= (now - item.scheduled_at).total_seconds() < policy.min_spacing_seconds
+                and item.plan.artwork_id in by_id
+                and item.plan.image_sha256 == by_id[item.plan.artwork_id].image_sha256
+                and item.plan.board_key == by_id[item.plan.artwork_id].board_key
+                and item.plan.movement == by_id[item.plan.artwork_id].movement
+                and (normalize_person_name(item.plan.artist or "") or "unknown")
+                == by_id[item.plan.artwork_id].raw_details.get("artist_key", "unknown")
+            ]
+            due = sorted(
+                due, key=lambda item: (item.scheduled_at, -item.score, item.plan.artwork_id)
+            )[: min(1, pin_budget)]
+            chosen_ids = {item.plan.artwork_id for item in due}
+            if summary.publish_ambiguous or summary.errors:
+                chosen_ids = set()
+                due = []
+            lookup = {artwork.canonical_id: artwork for artwork in artworks}
+            # Transient pool signals cannot make selected work duplicate itself.
+            self._candidate_hashes.clear()
+            self._known_perceptual_hashes = await self.state_repo.list_perceptual_hashes()
+            self._known_work_identities = []
+            self._work_identity_owner = {}
+            for work_key, artwork_id, identity in await self.state_repo.list_work_identities():
+                self._known_work_identities.append((work_key, identity))
+                self._work_identity_owner.setdefault(work_key, artwork_id)
+            for item in due:
+                outcome = await self._process_single_artwork(
+                    artwork=lookup[item.plan.artwork_id],
+                    run_id=run_id,
+                    summary=PipelineRunSummary(run_id=run_id, museum=summary.museum, dry_run=False),
+                    http_client=http_client,
+                    publish=True,
+                    pin_budget=pin_budget,
+                )
+                index = next(
+                    i for i, v in enumerate(summary.items) if v.canonical_id == item.plan.artwork_id
+                )
+                summary.items[index] = outcome
+                if outcome.decision in {PipelineDecision.PUBLISH_AMBIGUOUS, PipelineDecision.ERROR}:
+                    break
+        if publish:
+            summary.ready_dry_run_plans = 0
+        for result_item in summary.items:
+            if result_item.plan and result_item.canonical_id not in chosen_ids:
+                result_item.plan = None
+                result_item.decision = PipelineDecision.NOT_SELECTED
+                result_item.reason = (
+                    "Skipped by daily capacity, same-day identity, or diversity limits"
+                )
+                summary.not_selected += 1
 
     async def _record_run(
         self,
@@ -645,6 +893,18 @@ class PipelineRunner:
                 )
             summary.rights_approved += 1
 
+            if (
+                not artwork.title.strip()
+                or not artwork.museum_name.strip()
+                or (not artwork.identity.source_object_id.strip())
+            ):
+                return PipelineItemResult(
+                    canonical_id=canonical_id,
+                    title=title,
+                    decision=PipelineDecision.METADATA_INVALID,
+                    reason="Required source metadata missing",
+                )
+
             # ── Gate 2: Media URL & Image Validation ─────────────────────
             image_url = artwork.best_image_url
             if not image_url:
@@ -657,7 +917,10 @@ class PipelineRunner:
                 )
 
             needs_bytes = (
-                self.image_preparer is not None and self.image_preparer.mode == MediaMode.BASE64
+                (self.image_preparer is not None and self.image_preparer.mode == MediaMode.BASE64)
+                or self.settings.ai_curation_enabled
+                or publish
+                or self.analysis_service is not None
             )
             media_result = await self.media_validator.download_and_validate(
                 image_url, client=http_client, keep_bytes=needs_bytes
@@ -682,10 +945,89 @@ class PipelineRunner:
             if dedup is not None:
                 return dedup
 
+            if self.settings.ai_curation_enabled and not publish:
+                self._candidate_hashes.add(image_sha256)
+                if perceptual_hash:
+                    self._known_perceptual_hashes.append((perceptual_hash, canonical_id))
+                self._remember_work_identity(artwork)
             existing_record = await self.state_repo.get_record(canonical_id)
 
             # ── Gate 4: Movement Classification ──────────────────────────
             classification = self.classifier.classify(artwork)
+            analysis: ArtworkAnalysis | None = None
+            if self.settings.ai_curation_enabled or publish or self.analysis_service is not None:
+                if source_safety_risk(artwork):
+                    summary.ai_skipped += 1
+                    return PipelineItemResult(
+                        canonical_id=canonical_id,
+                        title=title,
+                        decision=PipelineDecision.AI_SKIPPED,
+                        reason="source_content_risk; skipped",
+                    )
+                conflict = classification_conflict(artwork, classification.primary_movement)
+                if conflict or classification.confidence_level in {
+                    ConfidenceLevel.LOW,
+                    ConfidenceLevel.NONE,
+                }:
+                    summary.held_for_review += 1
+                    return PipelineItemResult(
+                        canonical_id=canonical_id,
+                        title=title,
+                        decision=PipelineDecision.CLASSIFICATION_UNCERTAIN,
+                        reason=conflict
+                        or classification.reason
+                        or "Classification uncertain; skipped",
+                    )
+                if self.analysis_service is None:
+                    summary.ai_skipped += 1
+                    return PipelineItemResult(
+                        canonical_id=canonical_id,
+                        title=title,
+                        decision=PipelineDecision.AI_SKIPPED,
+                        reason="AI visual provider not configured; skipped",
+                    )
+                ai_request = AnalysisRequest.from_artwork(
+                    artwork,
+                    image_sha256=image_sha256,
+                    image_bytes=media_result.data or b"",
+                    content_type=media_result.content_type or "",
+                )
+                ai_request = ai_request.model_copy(
+                    update={
+                        "board_movements": {
+                            board.board_key: [m.value for m in board.movements]
+                            for board in self.boards_config.boards
+                            if board.enabled
+                        }
+                    }
+                )
+                try:
+                    analysis = await self.analysis_service.analyze(ai_request)
+                except AnalysisSkippedError as error:
+                    summary.ai_skipped += 1
+                    return PipelineItemResult(
+                        canonical_id=canonical_id,
+                        title=title,
+                        decision=PipelineDecision.AI_SKIPPED,
+                        reason=str(error),
+                    )
+                classification = MovementClassification(
+                    primary_movement=analysis.movement,
+                    confidence=analysis.confidence,
+                    confidence_level=ConfidenceLevel.HIGH,
+                    evidence=[
+                        *classification.evidence,
+                        ClassificationEvidence(
+                            evidence_type=EvidenceType.LLM_CLASSIFICATION,
+                            raw_value=",".join(field.value for field in analysis.evidence_fields),
+                            normalized_to=analysis.movement,
+                            weight=analysis.confidence,
+                            note=analysis.reason,
+                        ),
+                    ],
+                    reason=analysis.reason,
+                )
+
             movement_name = classification.primary_movement.value
             confidence = classification.confidence
 
@@ -706,7 +1048,7 @@ class PipelineRunner:
                     reason=(
                         f"Classification confidence too low ({confidence:.2f}, "
                         f"level={classification.confidence_level.value}) "
-                        f"for movement {movement_name}. Held for review."
+                        f"for movement {movement_name}. Skipped without operator review."
                     ),
                     movement=movement_name,
                     confidence=confidence,
@@ -760,10 +1102,14 @@ class PipelineRunner:
             target_board: BoardTarget = target
 
             # ── Gate 7: Plan / Publish ───────────────────────────────────
-            pin_meta = self.pin_composer.compose(artwork, movement_name, rights_eval, target_board)
+            pin_meta = (
+                self.pin_composer.compose_analysis(artwork, analysis, rights_eval, target_board)
+                if analysis
+                else self.pin_composer.compose(artwork, movement_name, rights_eval, target_board)
+            )
 
             if not publish:
-                return await self._record_dry_run(
+                prepared = await self._record_dry_run(
                     artwork=artwork,
                     run_id=run_id,
                     summary=summary,
@@ -776,6 +1122,13 @@ class PipelineRunner:
                     image_url=image_url,
                     image_sha256=image_sha256,
                 )
+                if analysis:
+                    prepared.raw_details = {
+                        "score": round(0.6 * analysis.suitability + 0.4 * analysis.confidence, 4),
+                        "artist_key": normalize_person_name(artwork.artist_name or "") or "unknown",
+                        "perceptual_hash": perceptual_hash,
+                    }
+                return prepared
 
             assert self.publisher is not None  # guaranteed when publish=True
             result = await self.publisher.publish(
@@ -922,6 +1275,14 @@ class PipelineRunner:
                 image_sha256=image_sha256,
             )
 
+        if self.settings.ai_curation_enabled and image_sha256 in self._candidate_hashes:
+            summary.duplicates_image_hash += 1
+            return PipelineItemResult(
+                canonical_id=canonical_id,
+                title=artwork.title,
+                decision=PipelineDecision.DUPLICATE_IMAGE_HASH,
+                reason="Duplicate original image within bounded candidate pool",
+            )
         existing_by_hash = await self.state_repo.check_image_hash(image_sha256)
         if existing_by_hash and existing_by_hash.artwork_canonical_id != canonical_id:
             summary.duplicates_image_hash += 1
@@ -1045,6 +1406,9 @@ class PipelineRunner:
             publishable=False,  # Dry run is strictly unpublishable
             dry_run=True,
             pin_metadata=pin_meta,
+            classification_evidence=[ev.model_dump(mode="json") for ev in classification.evidence],
+            routing_reason=classification.reason,
+            analysis_version=ANALYSIS_VERSION if self.analysis_service is not None else None,
         )
 
         # NOTE: no work identity is recorded here on purpose. A dry run must not

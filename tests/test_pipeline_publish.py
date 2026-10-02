@@ -31,6 +31,7 @@ from pinterest_art_bot.pinterest.errors import (
 from pinterest_art_bot.pipeline.models import DiscoveryMode, DiscoveryRequest, PipelineDecision
 from pinterest_art_bot.pipeline.runner import PipelineRunner
 from pinterest_art_bot.state.repository import InMemoryStateRepository
+from tests.ai_fixtures import safe_analysis_service
 from tests.conftest import FakeMuseumProvider
 
 
@@ -124,6 +125,7 @@ def build_runner(
         state_repo=repo,
         pinterest_client=SafePinterestClient(client, settings),
         settings=settings,
+        analysis_service=safe_analysis_service(settings, repo),
     )
 
 
@@ -757,6 +759,7 @@ class TestCrossSourceDeduplication:
             state_repo=repo,
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
+            analysis_service=safe_analysis_service(settings, repo),
         )
         second = await second_runner.run(
             DiscoveryRequest(museum="cleveland", limit=1, publish=True, rotate=False),
@@ -793,6 +796,7 @@ class TestCrossSourceDeduplication:
             state_repo=repo,
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
+            analysis_service=safe_analysis_service(settings, repo),
         )
         summary = await runner.run(
             DiscoveryRequest(museum="cleveland", limit=1, publish=True, rotate=False),
@@ -825,6 +829,7 @@ class TestCrossSourceDeduplication:
             state_repo=repo,
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
+            analysis_service=safe_analysis_service(settings, repo),
         )
         summary = await runner.run(
             DiscoveryRequest(museum="cleveland", limit=1, publish=True, rotate=False),
@@ -849,6 +854,7 @@ class TestCrossSourceDeduplication:
             state_repo=repo,
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
+            analysis_service=safe_analysis_service(settings, repo),
         )
         summary = await runner.run(
             DiscoveryRequest(museum="cleveland", limit=1, publish=True, rotate=False),
@@ -1053,6 +1059,7 @@ class TestBase64MediaMode:
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
             image_preparer=ImagePreparer(max_width=400, mode=MediaMode.BASE64),
+            analysis_service=safe_analysis_service(settings, repo),
         )
         assert runner.image_preparer is not None
         assert runner.image_preparer.mode == MediaMode.BASE64
@@ -1107,6 +1114,7 @@ class TestBase64MediaMode:
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
             image_preparer=ImagePreparer(max_width=320, mode=MediaMode.BASE64),
+            analysis_service=safe_analysis_service(settings, repo),
         )
         summary = await runner.run(
             DiscoveryRequest(museum="artic", limit=1, publish=True),
@@ -1132,6 +1140,7 @@ class TestBase64MediaMode:
             pinterest_client=SafePinterestClient(client, settings),
             settings=settings,
             image_preparer=ImagePreparer(max_width=320, mode=MediaMode.BASE64),
+            analysis_service=safe_analysis_service(settings, repo),
         )
         second_summary = await second.run(
             DiscoveryRequest(museum="cleveland", limit=1, publish=True),
@@ -1306,6 +1315,7 @@ def http_publish_runner(
         state_repo=repo,
         pinterest_client=SafePinterestClient(client, settings),
         settings=settings,
+        analysis_service=safe_analysis_service(settings, repo),
     )
     return runner, calls
 

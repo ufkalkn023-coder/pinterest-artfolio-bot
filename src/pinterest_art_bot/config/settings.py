@@ -94,7 +94,7 @@ class Settings(BaseSettings):
         description="Max retries for idempotent Pinterest GET requests. Writes are never retried.",
     )
     pinterest_max_pins_per_run: int = Field(
-        default=5,
+        default=1,
         ge=0,
         description="Hard cap on Pin writes per pipeline run.",
     )
@@ -112,10 +112,30 @@ class Settings(BaseSettings):
         description="Extra calls allowed on top of the hourly budget.",
     )
     pinterest_max_pins_per_day: int = Field(
-        default=50,
+        default=24,
         ge=0,
         description="Hard cap on Pin writes per calendar day across all runs.",
     )
+
+    # ── Autonomous AI curation (independent of publishing) ───────────
+    ai_curation_enabled: bool = False
+    ai_base_url: str = "https://api.openai.com/v1"
+    ai_api_key: str = Field(default="", repr=False)
+    ai_model: str = ""
+    ai_timeout_seconds: float = Field(default=30, gt=0, le=120)
+    ai_max_output_tokens: int = Field(default=1200, ge=100, le=4000)
+    ai_max_image_bytes: int = Field(default=5_000_000, ge=1, le=20_000_000)
+    ai_daily_request_limit: int = Field(default=72, ge=0, le=1000)
+    ai_daily_cost_limit_usd: float = Field(default=0, ge=0, allow_inf_nan=False)
+    ai_max_request_cost_usd: float = Field(default=1, gt=0, allow_inf_nan=False)
+    ai_safety_confidence_threshold: float = Field(default=0.95, ge=0.95, le=1)
+    ai_suitability_threshold: float = Field(default=0.7, ge=0, le=1)
+    curation_daily_target: int = Field(default=24, ge=0, le=100)
+    curation_per_run_limit: int = Field(default=24, ge=0, le=100)
+    curation_candidate_pool_limit: int = Field(default=72, ge=1, le=100)
+    curation_max_per_board: int = Field(default=6, ge=1, le=100)
+    curation_max_per_artist: int = Field(default=2, ge=1, le=100)
+    curation_min_spacing_seconds: int = Field(default=3600, ge=1)
 
     # ── Museum API keys ─────────────────────────────────────────────
     # Only sources with a registered adapter appear here. Adding a key without
@@ -158,7 +178,7 @@ class Settings(BaseSettings):
     # ── Classification thresholds ───────────────────────────────────
     movement_confidence_auto_threshold: float = Field(
         default=0.8,
-        ge=0.0,
+        ge=0.8,
         le=1.0,
         description="Minimum confidence for automatic board routing.",
     )

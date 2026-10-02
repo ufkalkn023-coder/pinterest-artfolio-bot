@@ -243,7 +243,7 @@ class TestPipelineRunner:
         assert summary.high_confidence_classified == 0
         assert summary.ready_dry_run_plans == 0
         assert summary.items[0].decision == PipelineDecision.CLASSIFICATION_UNCERTAIN
-        assert "Held for review" in summary.items[0].reason
+        assert "Skipped without operator review" in summary.items[0].reason
 
     @pytest.mark.asyncio
     async def test_item_level_failure_isolation(self, test_image_bytes):

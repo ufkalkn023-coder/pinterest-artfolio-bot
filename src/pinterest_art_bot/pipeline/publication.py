@@ -13,6 +13,8 @@ INVARIANTS preserved by this module:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import structlog
 
 from pinterest_art_bot.boards.config import BoardsConfiguration
@@ -54,6 +56,9 @@ class PublicationService:
         per_board_daily_limit: int = 0,
         preparer: ImagePreparer | None = None,
         cross_source_dedup_enabled: bool = True,
+        daily_write_limit: int = 24,
+        min_spacing_seconds: int = 0,
+        require_inspected_bytes: bool = False,
     ) -> None:
         self._client = client
         self._state_repo = state_repo
@@ -62,7 +67,11 @@ class PublicationService:
         self._per_board_daily_limit = per_board_daily_limit
         self._preparer = preparer
         self._cross_source_dedup_enabled = cross_source_dedup_enabled
+        self._daily_write_limit = daily_write_limit
+        self._min_spacing_seconds = min_spacing_seconds
+        self._require_inspected_bytes = require_inspected_bytes
         self._attempts_this_run = 0
+        self.write_calls_this_run = 0
         self._per_board_writes: dict[str, int] = {}
         # Board activity is loaded once per run so rotation stays cheap.
         self._board_activity: dict[str, int] = {}
@@ -76,6 +85,7 @@ class PublicationService:
     def reset_attempts(self) -> None:
         """Start a fresh budget for a new run."""
         self._attempts_this_run = 0
+        self.write_calls_this_run = 0
         self._per_board_writes = {}
 
     def load_board_activity(
@@ -230,6 +240,17 @@ class PublicationService:
                 image_sha256=image_sha256,
             )
 
+        if not await self._state_repo.reserve_pin_attempt(
+            datetime.now(UTC), self._daily_write_limit, self._min_spacing_seconds
+        ):
+            await self._state_repo.release_reservation(canonical_id, run_id)
+            return PipelineItemResult(
+                canonical_id=canonical_id,
+                title=artwork.title,
+                decision=PipelineDecision.PIN_BUDGET_EXHAUSTED,
+                reason="Daily write-attempt budget or actual write spacing exhausted",
+            )
+
         record = existing_record or PublicationRecord(artwork_canonical_id=canonical_id)
         self._apply_record_context(
             record,
@@ -264,6 +285,7 @@ class PublicationService:
         self._attach_media(request, image_bytes)
 
         try:
+            self.write_calls_this_run += 1
             pin = await self._client.create_pin(request)
         except PinterestAmbiguousWriteError as e:
             # INVARIANT: never retried. Parked for explicit reconciliation.
@@ -305,16 +327,23 @@ class PublicationService:
     def _attach_media(self, request: CreatePinRequest, image_bytes: bytes | None) -> None:
         """Upload a prepared image when configured, else keep the museum URL.
 
-        Preparation never blocks publishing: if the image cannot be re-encoded,
-        the original URL is used unchanged.
+        Autonomous visual publishing requires an upload derived from the
+        inspected bytes. Preparation failures stop that path. Legacy diagnostic
+        fixtures retain their original URL fallback behavior.
         """
         if self._preparer is None or self._preparer.mode != MediaMode.BASE64:
+            if self._require_inspected_bytes:
+                raise ValueError("Visual publishing requires inspected bytes in base64 mode")
             return
         if not image_bytes:
+            if self._require_inspected_bytes:
+                raise ValueError("Visual publishing requires inspected image bytes")
             return
 
         prepared = self._preparer.prepare(image_bytes, source_url=request.media_source_url)
         if prepared is None:
+            if self._require_inspected_bytes:
+                raise ValueError("Preparation of inspected image failed; publishing skipped")
             logger.warning("pin_media_fallback_to_url", url=request.media_source_url)
             return
 

@@ -147,6 +147,7 @@ class TestSchedulerLockLifecycle:
             scheduler_max_iterations=iterations,
             default_museum="artic",
             default_museum_limit=1,
+            ai_curation_enabled=False,
             can_publish=False,
             pipeline_max_pages=1,
         )
@@ -320,6 +321,7 @@ class TestLockOwnershipInvariants:
             scheduler_max_iterations=iterations,
             default_museum="artic",
             default_museum_limit=1,
+            ai_curation_enabled=False,
             can_publish=False,
             pipeline_max_pages=1,
         )
@@ -372,6 +374,7 @@ class TestLockOwnershipInvariants:
             scheduler_max_iterations=1,
             default_museum="artic",
             default_museum_limit=1,
+            ai_curation_enabled=False,
             can_publish=False,
             pipeline_max_pages=1,
         )
@@ -413,12 +416,8 @@ class TestLockOwnershipInvariants:
         finally:
             holder.release()
 
-    def test_reconcile_failure_propagates_and_releases(self, tmp_path):
-        """`run_once` only guards `runner.run`, so reconcile can raise.
-
-        That exception must escape unchanged AND release the lock — it must not
-        be converted into anything that looks like a retryable outcome.
-        """
+    def test_ambiguous_stop_releases_without_automatic_reconciliation(self, tmp_path):
+        """An uncertain write stops scheduling and releases ownership safely."""
         from pinterest_art_bot.pipeline.models import PipelineRunSummary
 
         class _AmbiguousRunner:
@@ -435,7 +434,7 @@ class TestLockOwnershipInvariants:
 
         scheduler._reconcile = failing_reconcile  # type: ignore[method-assign]
 
-        with pytest.raises(RuntimeError, match="reconcile exploded"):
-            asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
-
+        outcomes = asyncio.run(asyncio.wait_for(scheduler.run_forever(), timeout=15))
+        assert len(outcomes) == 1
+        assert outcomes[0].ambiguous == 1
         assert_lock_is_free(lock.path)

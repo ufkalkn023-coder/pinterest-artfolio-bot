@@ -366,7 +366,12 @@ def run_ingest(app: Application, args: argparse.Namespace) -> int:
 
     request = DiscoveryRequest(
         museum=args.museum or settings.default_museum,
-        limit=args.limit or settings.default_museum_limit,
+        limit=args.limit
+        or (
+            settings.curation_candidate_pool_limit
+            if settings.ai_curation_enabled
+            else settings.default_museum_limit
+        ),
         mode=mode,
         query=args.query,
         object_ids=list(args.object_ids or []),

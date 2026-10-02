@@ -333,3 +333,6 @@ Commit `uv.lock` changes deliberately and use `--locked` to prevent implicit res
 
 Project metadata declares MIT. A root licence file still requires confirmation
 of the copyright holder; the placeholder Git author does not establish one.
+
+AI-assisted planning and its disabled-production activation requirements are documented
+in [the curation baseline](docs/ai-curation.md).

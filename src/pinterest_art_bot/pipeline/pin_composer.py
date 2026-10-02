@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from pinterest_art_bot.ai.models import ArtworkAnalysis, CopyField, TitleStyle
 from pinterest_art_bot.domain.artwork import Artwork
 from pinterest_art_bot.domain.publication import BoardTarget, PinMetadata
 from pinterest_art_bot.domain.rights import RightsEvaluation, RightsStatus
@@ -107,6 +108,52 @@ class PinComposer:
             link=artwork.museum_object_url,
             alt_text=self.build_alt_text(artwork),
             board_target=board_target,
+        )
+
+    def compose_analysis(
+        self,
+        artwork: Artwork,
+        analysis: ArtworkAnalysis,
+        rights: RightsEvaluation,
+        board: BoardTarget,
+    ) -> PinMetadata:
+        """Render AI-selected copy using exclusively source-backed facts.
+
+        Provider prose is audit-only. A generated date, provenance or attribution
+        cannot enter Pin text through this interface.
+        """
+        movement = analysis.movement.value.replace("_", " ").title()
+        title = artwork.title
+        if analysis.title_style == TitleStyle.MOVEMENT_ARTWORK:
+            title = f"{movement}: {title}"
+        elif artwork.artist_name:
+            title = f"{title} — {artwork.artist_name}"
+        values = {
+            CopyField.TITLE: f"Artwork: {artwork.title}",
+            CopyField.ARTIST: f"Artist: {artwork.artist_name}",
+            CopyField.MUSEUM: f"Collection: {artwork.museum_name}",
+            CopyField.DATE: f"Date: {artwork.creation_date_text}",
+            CopyField.MEDIUM: f"Medium: {artwork.medium}",
+            CopyField.MOVEMENT: f"Movement: {movement}",
+        }
+        body = sanitize("\n".join(values[field] for field in analysis.description_fields))
+        disclosure = sanitize("\n".join(self._license_lines(artwork, rights)))
+        if rights.requires_attribution and rights.attribution_text:
+            disclosure += f"\nCredit: {rights.attribution_text}"
+        # Keep complete factual copy and disclosure, or reject the candidate.
+        # Truncation could remove the identifying artist or museum.
+        description = f"{body}\n{disclosure}"
+        title = sanitize(title)
+        if not title or len(title) > min(self._title_limit, 100):
+            raise ValueError("AI-selected title exceeds Pinterest limit")
+        if len(description) > min(self._description_limit, 800):
+            raise ValueError("AI-selected description exceeds Pinterest limit")
+        return PinMetadata(
+            title=title,
+            description=description,
+            link=artwork.museum_object_url,
+            alt_text=self.build_alt_text(artwork),
+            board_target=board,
         )
 
     def build_context(
