@@ -3,6 +3,8 @@
 Commands:
     status        show safety switches, museum sources, and board configuration
     ingest        discover, verify, classify, and plan (or publish)
+    analytics-ingest fetch bounded metrics for published Pins
+    ai-usage      show observed AI usage and configured limits
     boards-sync   resolve Pinterest board IDs into config/boards.yaml
     reconcile     resolve AMBIGUOUS writes left by network failures
     state         inspect publication state
@@ -18,9 +20,20 @@ import argparse
 import asyncio
 import json
 import sys
+from datetime import UTC, date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from pinterest_art_bot.bootstrap import Application, build_application, require_pinterest_client
+from pydantic import ValidationError
+
+from pinterest_art_bot.ai.budget import estimate_text_token_cost_usd
+from pinterest_art_bot.analytics.ingestion import AnalyticsIngestor
+from pinterest_art_bot.bootstrap import (
+    Application,
+    build_application,
+    build_sandbox_application,
+    require_pinterest_client,
+)
 from pinterest_art_bot.config.settings import Settings, get_settings
 from pinterest_art_bot.domain.publication import (
     RETRYABLE_PUBLICATION_STATES,
@@ -55,6 +68,17 @@ def parse_discovery_mode(value: str) -> DiscoveryMode:
         raise argparse.ArgumentTypeError(
             f"invalid discovery mode: '{value}' (choose from {choices})"
         ) from e
+
+
+def parse_analytics_budget(value: str) -> int:
+    """Bound metrics ingestion to at most 500 publication records per run."""
+    try:
+        budget = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("record budget must be an integer") from error
+    if budget < 1 or budget > 500:
+        raise argparse.ArgumentTypeError("record budget must be between 1 and 500")
+    return budget
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -131,6 +155,47 @@ def create_parser() -> argparse.ArgumentParser:
     )
     ingest.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
 
+    analytics_ingest = subparsers.add_parser(
+        "analytics-ingest", help="Fetch bounded analytics for published Pins."
+    )
+    analytics_ingest.add_argument("--start", type=date.fromisoformat, required=True)
+    analytics_ingest.add_argument("--end", type=date.fromisoformat, required=True)
+    analytics_ingest.add_argument("--record-budget", type=parse_analytics_budget, required=True)
+    analytics_ingest.add_argument(
+        "--cursor",
+        nargs=2,
+        metavar=("TIMESTAMP", "ARTWORK_ID"),
+        help="Continue after the prior report cursor.",
+    )
+    analytics_ingest.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="Use isolated Sandbox credentials and state storage.",
+    )
+
+    ai_usage = subparsers.add_parser(
+        "ai-usage", help="Show observed AI token usage and configured cost limits."
+    )
+    ai_usage.add_argument("--day", type=date.fromisoformat, default=datetime.now(UTC).date())
+
+    sandbox_boards = subparsers.add_parser(
+        "sandbox-boards", help="Discover owned Sandbox boards; no board writes."
+    )
+    sandbox_boards.add_argument("--max-pages", type=int, default=10)
+    sandbox_boards.add_argument(
+        "--persist", action="store_true", help="Save verified IDs in isolated Sandbox config."
+    )
+    sandbox_canary = subparsers.add_parser(
+        "sandbox-canary", help="One gated Sandbox Pin for one Cleveland artwork."
+    )
+    sandbox_canary.add_argument("--object-id", required=True)
+    sandbox_canary.add_argument("--max-pages", type=int, default=10)
+    sandbox_reconcile = subparsers.add_parser(
+        "sandbox-reconcile", help="Read-only reconciliation of isolated Sandbox state."
+    )
+    sandbox_reconcile.add_argument("--limit", type=int, default=1)
+    sandbox_reconcile.add_argument("--json", action="store_true", default=True)
+
     boards = subparsers.add_parser(
         "boards-sync",
         help="Resolve Pinterest board IDs and persist them to the board config.",
@@ -140,6 +205,12 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Create boards that do not exist yet (requires PINTEREST_AUTO_CREATE_BOARDS=true).",
+    )
+    boards.add_argument(
+        "--max-pages", type=int, default=10, help="Complete board scan page budget."
+    )
+    boards.add_argument(
+        "--report-only", action="store_true", help="Discover without changing local config."
     )
     boards.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
 
@@ -467,8 +538,13 @@ def run_boards_sync(app: Application, args: argparse.Namespace) -> int:
     path = settings.boards_config_file
 
     config = load_config(app)
-    report = asyncio.run(sync_board_ids(config, client, create_missing=args.create))
-    write_boards_config(config, path)
+    report = asyncio.run(
+        sync_board_ids(
+            config, client, create_missing=args.create, max_pages=getattr(args, "max_pages", 10)
+        )
+    )
+    if not getattr(args, "report_only", False):
+        write_boards_config(config, path)
 
     if args.json:
         print(report.model_dump_json(indent=2))
@@ -772,6 +848,89 @@ def run_schedule(app: Application, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def run_analytics_ingest(app: Application, args: argparse.Namespace) -> int:
+    """Ingest a finite date window of metrics through the wired Pinterest client."""
+    if not 1 <= args.record_budget <= 500:
+        sys.stderr.write("ERROR: --record-budget must be between 1 and 500.\n")
+        return EXIT_USAGE
+    client = app.pinterest_client
+    if client is None:
+        sys.stderr.write(
+            "BLOCKED: Pinterest analytics requires configured PINTEREST_ACCESS_TOKEN.\n"
+        )
+        return EXIT_BLOCKED
+
+    cursor: tuple[str, str] | None = None
+    if args.cursor:
+        timestamp, artwork_id = args.cursor
+        if not artwork_id.strip():
+            raise ValueError("--cursor artwork ID must not be empty")
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        except ValueError as error:
+            raise ValueError("--cursor timestamp must be an ISO-8601 timestamp") from error
+        if parsed_timestamp.tzinfo is None or parsed_timestamp.utcoffset() is None:
+            raise ValueError("--cursor timestamp must include a timezone")
+        cursor = (parsed_timestamp.astimezone(UTC).isoformat(), artwork_id)
+
+    report = asyncio.run(
+        AnalyticsIngestor(client, app.state_repo).ingest(
+            args.start,
+            args.end,
+            record_budget=args.record_budget,
+            cursor=cursor,
+        )
+    )
+    payload = {**vars(report), "partial": report.partial}
+    print(json.dumps(payload, indent=2))
+    return EXIT_ERROR if report.partial else EXIT_OK
+
+
+def run_ai_usage(app: Application, args: argparse.Namespace) -> int:
+    """Report observed token usage with explicit limits and text-only estimate scope."""
+    day = args.day.isoformat()
+    ledger = app.ai_budget_ledger
+    usage = asyncio.run(ledger.ai_usage(day)) if ledger is not None else {}
+
+    def token_count(name: str) -> int | None:
+        value = usage.get(name)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    settings = app.settings
+    parsed_url = urlsplit(settings.ai_base_url)
+    input_rate = settings.ai_input_cost_per_million_usd
+    output_rate = settings.ai_output_cost_per_million_usd
+    payload = {
+        "provider": parsed_url.hostname or "configured endpoint",
+        "model": settings.ai_model,
+        "day": day,
+        "usage": usage,
+        "configured": {
+            "ai_curation_enabled": settings.ai_curation_enabled,
+            "daily_request_limit": settings.ai_daily_request_limit,
+            "daily_cost_limit_usd": settings.ai_daily_cost_limit_usd,
+            "monthly_cost_limit_usd": settings.ai_monthly_cost_limit_usd,
+            "input_cost_per_million_usd": input_rate,
+            "output_cost_per_million_usd": output_rate,
+        },
+        "estimated_text_token_cost_usd": estimate_text_token_cost_usd(
+            token_count("input_tokens"),
+            token_count("output_tokens"),
+            input_cost_per_million_usd=input_rate,
+            output_cost_per_million_usd=output_rate,
+        ),
+        "estimate_scope": (
+            "text-token estimate only; excludes image tokenization and other provider charges"
+        ),
+        "usage_semantics": (
+            "token counts are observed where known; reserved_cost is a budget reservation, "
+            "not provider invoice spend"
+        ),
+    }
+    print(json.dumps(payload, indent=2))
+    return EXIT_OK
+
+
 def load_config(app: Application) -> Any:
     """Return the application's board configuration model."""
     return app.boards_config
@@ -802,22 +961,57 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return EXIT_USAGE
 
-    settings = get_settings()
+    try:
+        settings = get_settings()
+    except ValidationError as error:
+        messages = [
+            str(item["msg"]) for item in error.errors(include_input=False, include_context=False)
+        ]
+        sys.stderr.write("CONFIGURATION ERROR: " + "; ".join(messages) + "\n")
+        return EXIT_USAGE
     _apply_logging(settings, args)
 
     try:
-        app = build_application(settings)
-    except PinterestError as e:
+        app = (
+            build_sandbox_application(settings)
+            if args.command.startswith("sandbox-") or getattr(args, "sandbox", False)
+            else build_application(settings)
+        )
+    except (PinterestError, ValueError) as e:
         sys.stderr.write(f"ERROR: {e}\n")
         return EXIT_ERROR
 
     try:
+        if args.command == "sandbox-boards":
+            from pinterest_art_bot.pinterest.sandbox import discover_sandbox_boards
+
+            report = asyncio.run(discover_sandbox_boards(app, max_pages=args.max_pages))
+            if args.persist:
+                write_boards_config(app.boards_config, app.settings.boards_config_file)
+            print(report.model_dump_json(indent=2))
+            return EXIT_OK
+        if args.command == "sandbox-canary":
+            from pinterest_art_bot.pinterest.sandbox import run_sandbox_canary
+
+            result = asyncio.run(
+                run_sandbox_canary(app, object_id=args.object_id, max_pages=args.max_pages)
+            )
+            print(json.dumps(result, indent=2))
+            run = result["run"]
+            confirmed = any(row.get("confirmed") for row in result["reconciliation"])
+            return EXIT_OK if run["published"] == 1 and confirmed else EXIT_BLOCKED
+        if args.command == "sandbox-reconcile":
+            return run_reconcile(app, args)
         if args.command == "preflight":
             return run_preflight(app, args)
         if args.command == "status":
             return run_status(app, args)
         if args.command == "ingest":
             return run_ingest(app, args)
+        if args.command == "analytics-ingest":
+            return run_analytics_ingest(app, args)
+        if args.command == "ai-usage":
+            return run_ai_usage(app, args)
         if args.command == "boards-sync":
             return run_boards_sync(app, args)
         if args.command == "reconcile":

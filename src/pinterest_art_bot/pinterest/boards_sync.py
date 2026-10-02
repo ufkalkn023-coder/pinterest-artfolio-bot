@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 import yaml
@@ -32,6 +32,8 @@ class BoardMatch(BaseModel):
     board_name: str
     board_id: str
     was_created: bool = False
+    match_kind: Literal["exact", "normalized", "created"] = "exact"
+    remote_name: str = ""
 
 
 class BoardSyncReport(BaseModel):
@@ -46,6 +48,7 @@ class BoardSyncReport(BaseModel):
         description="Configured boards skipped because Pinterest has same-named duplicates.",
     )
     total_remote: int = 0
+    ambiguous_keys: list[str] = Field(default_factory=list)
 
     @property
     def matched_count(self) -> int:
@@ -61,9 +64,11 @@ def normalize_board_name(name: str) -> str:
     return " ".join(name.strip().lower().replace("_", " ").split())
 
 
-async def fetch_remote_boards(client: PinterestClient) -> list[PinterestBoard]:
+async def fetch_remote_boards(
+    client: PinterestClient, *, max_pages: int = 10
+) -> list[PinterestBoard]:
     """List all boards on the authenticated account."""
-    return await client.list_boards()
+    return await client.list_boards(max_pages=max_pages)
 
 
 async def sync_board_ids(
@@ -71,6 +76,8 @@ async def sync_board_ids(
     client: PinterestClient,
     *,
     create_missing: bool = False,
+    max_pages: int = 10,
+    owned_by_username: str | None = None,
 ) -> BoardSyncReport:
     """Resolve board IDs for every enabled board in the configuration.
 
@@ -78,8 +85,17 @@ async def sync_board_ids(
     ``create_missing`` is True, unmatched boards are created on Pinterest
     (requires the board-creation safety switch to be enabled in the client).
     """
-    remote_boards = await fetch_remote_boards(client)
-    report = BoardSyncReport(total_remote=len(remote_boards))
+    remote_boards = await fetch_remote_boards(client, max_pages=max_pages)
+    total_remote = len(remote_boards)
+    if owned_by_username is not None:
+        remote_boards = [
+            b
+            for b in remote_boards
+            if b.owner_username
+            and b.owner_username.casefold() == owned_by_username.casefold()
+            and b.collaborator_count == 0
+        ]
+    report = BoardSyncReport(total_remote=total_remote)
 
     # Two boards with the same normalised name cannot be told apart safely, so
     # neither is matched: guessing could route Pins to the wrong board.
@@ -99,6 +115,12 @@ async def sync_board_ids(
     for key in ambiguous_names:
         by_name.pop(key, None)
 
+    configured_names_list = [normalize_board_name(b.board_name) for b in config.boards if b.enabled]
+    ambiguous_names.update(
+        name for name in configured_names_list if configured_names_list.count(name) > 1
+    )
+    for name in ambiguous_names:
+        by_name.pop(name, None)
     matched_remote_ids: set[str] = set()
 
     for board_config in config.boards:
@@ -108,7 +130,9 @@ async def sync_board_ids(
 
         remote = by_name.get(normalize_board_name(board_config.board_name))
         if remote is None and normalize_board_name(board_config.board_name) in ambiguous_names:
+            board_config.board_id = None
             report.ambiguous_names.append(board_config.board_name)
+            report.ambiguous_keys.append(board_config.board_key)
             continue
         if remote is None and create_missing:
             created = await client.create_board(
@@ -125,6 +149,7 @@ async def sync_board_ids(
             )
 
         if remote is None:
+            board_config.board_id = None
             report.unmatched_keys.append(board_config.board_key)
             logger.warning(
                 "board_unmatched",
@@ -141,6 +166,14 @@ async def sync_board_ids(
                 board_name=board_config.board_name,
                 board_id=remote.id,
                 was_created=remote not in remote_boards,
+                match_kind=(
+                    "created"
+                    if remote not in remote_boards
+                    else "exact"
+                    if remote.name == board_config.board_name
+                    else "normalized"
+                ),
+                remote_name=remote.name,
             )
         )
 
@@ -213,9 +246,7 @@ def _patch_board_ids(text: str, config: BoardsConfiguration) -> str | None:
     a full rewrite instead of silently corrupting the file.
     """
     lines = text.splitlines(keepends=True)
-    board_ids = {
-        board.board_key: board.board_id for board in config.boards if board.board_id is not None
-    }
+    board_ids = {board.board_key: board.board_id for board in config.boards}
     if not board_ids:
         return text
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -39,6 +40,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # ── Safety switches (ALL default OFF) ───────────────────────────
@@ -76,8 +78,13 @@ class Settings(BaseSettings):
     # ── Pinterest API ───────────────────────────────────────────────
     pinterest_access_token: str = Field(
         default="",
+        repr=False,
         description="Pinterest OAuth access token. Empty = not configured.",
     )
+    pinterest_environment: Literal["production", "sandbox"] = "production"
+    pinterest_sandbox_access_token: str = Field(default="", repr=False)
+    sandbox_pin_writes_enabled: bool = False
+    sandbox_root_path: str | None = None
     pinterest_api_base_url: str = Field(
         default="https://api.pinterest.com/v5",
         description="Pinterest API base URL.",
@@ -121,12 +128,21 @@ class Settings(BaseSettings):
     ai_curation_enabled: bool = False
     ai_base_url: str = "https://api.openai.com/v1"
     ai_api_key: str = Field(default="", repr=False)
-    ai_model: str = ""
+    ai_model: str = "gpt-6-luna"
+    ai_budget_db_path: str = "data/ai-budget.db"
     ai_timeout_seconds: float = Field(default=30, gt=0, le=120)
     ai_max_output_tokens: int = Field(default=1200, ge=100, le=4000)
     ai_max_image_bytes: int = Field(default=5_000_000, ge=1, le=20_000_000)
     ai_daily_request_limit: int = Field(default=72, ge=0, le=1000)
     ai_daily_cost_limit_usd: float = Field(default=0, ge=0, allow_inf_nan=False)
+    ai_monthly_cost_limit_usd: float = Field(default=0, ge=0, le=3, allow_inf_nan=False)
+    ai_monthly_soft_target_usd: float = Field(default=1, ge=0, le=3, allow_inf_nan=False)
+    ai_input_cost_per_million_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    ai_output_cost_per_million_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    ai_max_retries: int = Field(default=2, ge=0, le=3)
+    growth_optimizer_enabled: bool = False
+    growth_snapshot_budget: int = Field(default=1000, ge=1, le=10000)
+    growth_exploration_fraction: float = Field(default=0.2, ge=0, le=1)
     ai_max_request_cost_usd: float = Field(default=1, gt=0, allow_inf_nan=False)
     ai_safety_confidence_threshold: float = Field(default=0.95, ge=0.95, le=1)
     ai_suitability_threshold: float = Field(default=0.7, ge=0, le=1)
@@ -357,9 +373,37 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _validate_safety_combinations(self) -> Settings:
         """Refuse unsafe switch combinations at construction time."""
-        publishing = self.publish_to_pinterest
+        if self.pinterest_environment == "sandbox":
+            if self.sandbox_root_path is None:
+                raise ValueError("Sandbox must be configured through isolated Sandbox settings")
+            root = Path(self.sandbox_root_path).resolve()
+            paths = [
+                Path(value).resolve()
+                for value in (self.state_db_path, self.scheduler_lock_path, self.boards_config_path)
+            ]
+            if paths != [root / "state.db", root / "scheduler.lock", root / "boards.yaml"]:
+                raise ValueError(
+                    "Sandbox storage and board configuration must be isolated in its root"
+                )
+            if self.pinterest_api_base_url.rstrip("/") != "https://api-sandbox.pinterest.com/v5":
+                raise ValueError("Sandbox endpoint must be the official Sandbox API")
+            if (
+                self.publish_to_pinterest
+                or self.pinterest_auto_create_boards
+                or self.pinterest_production_schedule_enabled
+            ):
+                raise ValueError("Production switches must remain OFF in Sandbox")
+            if self.pinterest_max_pins_per_run > 1 or self.pinterest_max_pins_per_day > 1:
+                raise ValueError("Sandbox limits must not exceed one Pin per run/day")
+            if self.pinterest_access_token:
+                raise ValueError("Sandbox cannot load a production token")
+            if self.sandbox_pin_writes_enabled and not self.pinterest_sandbox_access_token.strip():
+                raise ValueError("Sandbox publishing requires PINTEREST_SANDBOX_ACCESS_TOKEN")
+        elif self.sandbox_pin_writes_enabled:
+            raise ValueError("Sandbox writes cannot use the production environment")
+        publishing = self.publish_to_pinterest or self.sandbox_pin_writes_enabled
 
-        if publishing and not self.pinterest_access_token.strip():
+        if publishing and not self.effective_pinterest_token.strip():
             raise ValueError(
                 "PUBLISH_TO_PINTEREST=true requires PINTEREST_ACCESS_TOKEN to be set. "
                 "Publishing is never enabled by credentials alone."
@@ -407,7 +451,15 @@ class Settings(BaseSettings):
     @property
     def is_pinterest_configured(self) -> bool:
         """Whether Pinterest credentials are present (does NOT mean publishing is enabled)."""
-        return bool(self.pinterest_access_token.strip())
+        return bool(self.effective_pinterest_token.strip())
+
+    @property
+    def effective_pinterest_token(self) -> str:
+        return (
+            self.pinterest_sandbox_access_token
+            if self.pinterest_environment == "sandbox"
+            else self.pinterest_access_token
+        )
 
     @property
     def can_publish(self) -> bool:
@@ -415,7 +467,12 @@ class Settings(BaseSettings):
 
         Requires both: credentials present AND publish switch enabled.
         """
-        return self.publish_to_pinterest and self.is_pinterest_configured
+        enabled = (
+            self.sandbox_pin_writes_enabled
+            if self.pinterest_environment == "sandbox"
+            else self.publish_to_pinterest
+        )
+        return enabled and self.is_pinterest_configured
 
     @property
     def can_create_boards(self) -> bool:
@@ -430,7 +487,13 @@ class Settings(BaseSettings):
     @property
     def effective_max_pins_per_run(self) -> int:
         """Per-run pin budget, never exceeding the daily cap."""
-        return min(self.pinterest_max_pins_per_run, self.pinterest_max_pins_per_day)
+        cap = 1 if self.ai_curation_enabled else self.pinterest_max_pins_per_run
+        return min(cap, self.pinterest_max_pins_per_run, self.effective_daily_write_limit)
+
+    @property
+    def effective_daily_write_limit(self) -> int:
+        cap = 24 if self.ai_curation_enabled else self.pinterest_max_pins_per_day
+        return min(cap, self.pinterest_max_pins_per_day)
 
     @property
     def state_db_file(self) -> Path:

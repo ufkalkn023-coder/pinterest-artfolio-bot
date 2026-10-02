@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -30,12 +31,14 @@ import structlog
 
 from pinterest_art_bot.ai.models import ANALYSIS_VERSION, AnalysisRequest, ArtworkAnalysis
 from pinterest_art_bot.ai.service import AnalysisService, AnalysisSkippedError
+from pinterest_art_bot.analytics.models import PinMetricSnapshot
 from pinterest_art_bot.boards.config import BoardsConfiguration, default_boards_config
 from pinterest_art_bot.boards.router import BoardRouter, RoutingStatus
 from pinterest_art_bot.classification.classifier import MovementClassifier
 from pinterest_art_bot.classification.consistency import classification_conflict
 from pinterest_art_bot.config.settings import Settings, build_settings
 from pinterest_art_bot.curation.eligibility import EligibilityEvaluator
+from pinterest_art_bot.curation.optimizer import GrowthOptimizationPolicy, rank_candidates
 from pinterest_art_bot.curation.planning import (
     DailyPlanner,
     PlanningPolicy,
@@ -166,10 +169,10 @@ class PipelineRunner:
                 per_board_daily_limit=self.settings.max_pins_per_board_per_day,
                 preparer=self.image_preparer,
                 cross_source_dedup_enabled=self.settings.cross_source_dedup_enabled,
-                daily_write_limit=self.settings.pinterest_max_pins_per_day,
+                daily_write_limit=self.settings.effective_daily_write_limit,
                 require_inspected_bytes=self.settings.ai_curation_enabled,
                 min_spacing_seconds=(
-                    self.settings.curation_min_spacing_seconds
+                    max(3600, self.settings.curation_min_spacing_seconds)
                     if self.settings.ai_curation_enabled
                     else 0
                 ),
@@ -505,8 +508,61 @@ class PipelineRunner:
             for item in by_id.values()
             if item.plan
         ]
+        rank_for_slot: Callable[[list[RankedCandidate], datetime], list[RankedCandidate]] | None = (
+            None
+        )
+        if self.settings.growth_optimizer_enabled:
+            start = now.date() - timedelta(days=29)
+            raw_snapshots = await self.state_repo.recent_metric_snapshots(
+                start,
+                now.date(),
+                limit=self.settings.growth_snapshot_budget + 1,
+            )
+            if len(raw_snapshots) <= self.settings.growth_snapshot_budget:
+                snapshots = [PinMetricSnapshot.model_validate(row) for row in raw_snapshots]
+                base_scores = {item.plan.artwork_id: item.score for item in ranked}
+
+                def rank_slot(pool: list[RankedCandidate], slot: datetime) -> list[RankedCandidate]:
+                    target = min(24, self.settings.curation_daily_target)
+                    elapsed = (
+                        slot - slot.replace(hour=0, minute=0, second=0, microsecond=0)
+                    ).total_seconds()
+                    index = int(elapsed // (86400 / target)) if target else 0
+                    base_pool = [
+                        item.model_copy(update={"score": base_scores[item.plan.artwork_id]})
+                        for item in pool
+                    ]
+                    optimized = rank_candidates(
+                        base_pool,
+                        snapshots,
+                        as_of=now.date(),
+                        allocation_index=index,
+                        policy=GrowthOptimizationPolicy(
+                            exploration_fraction=self.settings.growth_exploration_fraction,
+                        ),
+                    )
+                    for row in optimized.ranked:
+                        by_id[row.candidate.plan.artwork_id].raw_details["growth_explanation"] = (
+                            row.explanation
+                        )
+                    return [
+                        row.candidate.model_copy(
+                            update={
+                                "score": row.score,
+                                "growth_priority": row.priority,
+                                "growth_explanation": row.explanation,
+                            }
+                        )
+                        for row in optimized.ranked
+                    ]
+
+                rank_for_slot = rank_slot
+            else:
+                logger.warning(
+                    "growth_history_incomplete", budget=self.settings.growth_snapshot_budget
+                )
         policy = PlanningPolicy(
-            daily_target=self.settings.curation_daily_target,
+            daily_target=min(24, self.settings.curation_daily_target),
             per_run_limit=self.settings.curation_per_run_limit,
             candidate_pool_limit=self.settings.curation_candidate_pool_limit,
             max_per_board=self.settings.curation_max_per_board,
@@ -535,12 +591,12 @@ class PipelineRunner:
             slot = since + timedelta(seconds=int(elapsed // step) * step)
             planning_now = slot
         selected = (
-            DailyPlanner(policy)
+            DailyPlanner(policy, rank_for_slot=rank_for_slot)
             .select(
                 ranked,
                 now=planning_now,
                 existing=existing,
-                daily_write_limit=self.settings.pinterest_max_pins_per_day,
+                daily_write_limit=self.settings.effective_daily_write_limit,
                 published_today=max(0, published - stored_published),
                 board_counts=board_counts,
                 artist_counts=artist_counts,
@@ -609,6 +665,9 @@ class PipelineRunner:
                 index = next(
                     i for i, v in enumerate(summary.items) if v.canonical_id == item.plan.artwork_id
                 )
+                explanation = summary.items[index].raw_details.get("growth_explanation")
+                if explanation is not None:
+                    outcome.raw_details["growth_explanation"] = explanation
                 summary.items[index] = outcome
                 if outcome.decision in {PipelineDecision.PUBLISH_AMBIGUOUS, PipelineDecision.ERROR}:
                     break
@@ -795,7 +854,7 @@ class PipelineRunner:
         """How many Pins this run may write, respecting run and daily caps."""
         midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         published_today = await self.state_repo.count_published_since(midnight)
-        daily_remaining = max(0, self.settings.pinterest_max_pins_per_day - published_today)
+        daily_remaining = max(0, self.settings.effective_daily_write_limit - published_today)
         return min(self.settings.effective_max_pins_per_run, daily_remaining)
 
     async def _load_board_activity(self) -> None:
@@ -821,14 +880,26 @@ class PipelineRunner:
         """Read (never write) live Pinterest boards to resolve IDs by name."""
         if self.pinterest_client is None:
             return
+        if self.settings.pinterest_environment == "sandbox":
+            # Only the canary's verified owned, non-group, unique config IDs may route.
+            self._remote_board_ids = {}
+            if self.publisher is not None:
+                self.publisher.set_remote_board_ids({})
+            return
         try:
             boards = await self.pinterest_client.list_boards()
         except PinterestError as e:
             logger.warning("remote_board_lookup_failed", error=str(e))
             return
 
+        ambiguous: set[str] = set()
         for board in boards:
-            self._remote_board_ids[normalize_board_name(board.name)] = board.id
+            name = normalize_board_name(board.name)
+            if name in self._remote_board_ids:
+                ambiguous.add(name)
+            self._remote_board_ids[name] = board.id
+        for name in ambiguous:
+            self._remote_board_ids.pop(name, None)
         if self.publisher is not None:
             self.publisher.set_remote_board_ids(self._remote_board_ids)
         logger.info("remote_boards_loaded", count=len(self._remote_board_ids))

@@ -67,3 +67,6 @@ data/media/
 # Logs
 logs/
 *.log
+
+# Isolated Sandbox runtime boards/state/lock (never production configuration).
+data/sandbox/

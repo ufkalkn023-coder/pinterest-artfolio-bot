@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import structlog
 
+from pinterest_art_bot.ai.ledger import SqliteAIBudgetLedger
 from pinterest_art_bot.ai.provider import ChatCompletionsProvider
 from pinterest_art_bot.ai.service import AnalysisService
 from pinterest_art_bot.boards.config import BoardsConfiguration, load_boards_config
@@ -38,6 +40,9 @@ from pinterest_art_bot.rights.evaluator import RightsEvaluator
 from pinterest_art_bot.state.factory import create_state_repository
 from pinterest_art_bot.state.repository import StateRepository
 
+if TYPE_CHECKING:
+    from pinterest_art_bot.config.sandbox import SandboxConfiguration
+
 logger = structlog.get_logger()
 
 
@@ -51,9 +56,12 @@ class Application:
     state_repo: StateRepository
     runner: PipelineRunner
     pinterest_client: PinterestClient | None = None
+    ai_budget_ledger: SqliteAIBudgetLedger | None = None
 
     def close(self) -> None:
         """Release resources owned by the application."""
+        if self.ai_budget_ledger is not None:
+            self.ai_budget_ledger.close()
         closer = getattr(self.state_repo, "close", None)
         if callable(closer):
             closer()
@@ -100,6 +108,7 @@ def build_application(
     state_repo = create_state_repository(config, in_memory=in_memory_state)
     pinterest_client = build_pinterest_client(config)
 
+    ai_budget_ledger: SqliteAIBudgetLedger | None = None
     analysis_service: AnalysisService | None = None
     if config.ai_curation_enabled and config.ai_api_key.strip() and config.ai_model.strip():
         provider = ChatCompletionsProvider(
@@ -109,7 +118,17 @@ def build_application(
             timeout_seconds=config.ai_timeout_seconds,
             max_output_tokens=config.ai_max_output_tokens,
         )
-        analysis_service = AnalysisService(provider, state_repo, config, boards_config)
+        budget_path = Path(config.ai_budget_db_path).expanduser()
+        if budget_path.resolve() in {
+            config.state_db_file.resolve(),
+            Path(config.scheduler_lock_path).resolve(),
+            config.boards_config_file.resolve(),
+        }:
+            raise ValueError("AI budget ledger must use a separate budget-only database path")
+        ai_budget_ledger = SqliteAIBudgetLedger(budget_path)
+        analysis_service = AnalysisService(
+            provider, state_repo, config, boards_config, budget_ledger=ai_budget_ledger
+        )
     if config.can_publish and not config.ai_curation_enabled:
         raise ValueError(
             "Autonomous publishing requires AI_CURATION_ENABLED and visual safety analysis"
@@ -167,7 +186,9 @@ def build_application(
 
     logger.info(
         "application_built",
-        publish_to_pinterest=config.can_publish,
+        publish_to_pinterest=config.publish_to_pinterest,
+        pinterest_environment=config.pinterest_environment,
+        effective_pin_writes=config.can_publish,
         auto_create_boards=config.can_create_boards,
         schedule_enabled=config.can_schedule,
         state_db=str(config.state_db_file),
@@ -181,4 +202,16 @@ def build_application(
         state_repo=state_repo,
         runner=runner,
         pinterest_client=pinterest_client,
+        ai_budget_ledger=ai_budget_ledger,
     )
+
+
+def build_sandbox_application(
+    settings: Settings | None = None,
+    sandbox: SandboxConfiguration | None = None,
+) -> Application:
+    """Wire Sandbox through the same gates using independent persistent state."""
+    from pinterest_art_bot.config.sandbox import SandboxConfiguration, sandbox_settings
+
+    config = sandbox_settings(settings or get_settings(), sandbox or SandboxConfiguration())
+    return build_application(config)

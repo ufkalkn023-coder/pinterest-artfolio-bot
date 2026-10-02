@@ -10,6 +10,7 @@ from __future__ import annotations
 import structlog
 
 from pinterest_art_bot.config.settings import Settings
+from pinterest_art_bot.state.environment import bind_state_environment
 from pinterest_art_bot.state.repository import StateRepository
 from pinterest_art_bot.state.sqlite import SqliteStateRepository
 
@@ -29,5 +30,6 @@ def create_state_repository(
         return SqliteStateRepository(IN_MEMORY)
 
     db_path = settings.state_db_file
+    bind_state_environment(db_path, settings.pinterest_environment)
     logger.debug("state_repository_selected", backend="sqlite", path=str(db_path))
     return SqliteStateRepository(db_path)

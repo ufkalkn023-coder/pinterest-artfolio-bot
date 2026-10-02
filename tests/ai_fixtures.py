@@ -91,6 +91,7 @@ def safe_analysis_service(
             "ai_daily_cost_limit_usd": 1000,
             "ai_daily_request_limit": 1000,
             "ai_max_request_cost_usd": 0.1,
+            "ai_monthly_cost_limit_usd": 1000,
         }
     )
     return AnalysisService(_SafeAnalysisProvider(), repo, ai_settings, boards)

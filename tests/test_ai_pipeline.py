@@ -147,6 +147,7 @@ async def test_curated_dispatch_ranks_pool_and_stops_on_ambiguous(monkeypatch):
         pin_media_mode="base64",
         ai_daily_cost_limit_usd=10,
         ai_max_request_cost_usd=0.1,
+        ai_monthly_cost_limit_usd=3,
         perceptual_hash_enabled=False,
         cross_source_dedup_enabled=False,
     )

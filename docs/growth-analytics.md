@@ -1,0 +1,19 @@
+# Growth analytics foundation
+
+## Ingestion boundary
+
+`AnalyticsIngestor` receives the already-wired Pinterest client and state repository. It scans authoritative `PUBLISHED` records through `StateRepository.list_published_records`, calls `get_pin_analytics(pin_id, start, end)` once per eligible Pin, and persists validated `PinMetricSnapshot` data through `save_metric_snapshot`. It does not construct clients or make direct HTTP calls.
+
+Every run requires inclusive, ordered `start` and `end` dates spanning no more than 90 dates and a positive `record_budget`. Pass the report's `next_cursor` to the next run to continue through publication history. `has_more` and `unprocessed_records` report truncation; the latter is a lower bound because the scan reads only one record past its budget. Read failures increment `failed`, malformed responses increment `skipped_malformed`, and missing metrics remain `None`. The snapshot key is stable for `(pin_id, start, end)`, so re-ingestion replaces that interval rather than duplicating it. The snapshot includes the authoritative publication's board ID where known and provenance `pinterest_pin_analytics`.
+
+Pinterest v5 exposes `GET /pins/{pin_id}/analytics` with required start and end dates and a `PinAnalyticsResponse` whose dynamic sections contain `summary_metrics`. That per-Pin endpoint has no pagination. The API also documents a beta multi-Pin endpoint supporting up to 100 IDs, but it is not used by this boundary. Confirm app access, token scopes (`pins:read`, `boards:read`), and the endpoint's availability for the target account before enabling scheduled ingestion. See the [official OpenAPI description](https://raw.githubusercontent.com/pinterest/api-description/main/v5/openapi.yaml).
+
+## Growth recommendations
+
+`rank_candidates(candidates, snapshots, as_of=..., policy=..., allocation_index=...)` is a pure integration point for ranked planning candidates. It joins candidates to analytics by Pinterest `board_id`, keeps only complete impression/save counts whose entire interval falls within the trailing recency window, and removes overlapping intervals per Pin. Equal-observation conflicts have a canonical payload tie-break, so input ordering cannot alter the result. A board becomes eligible only after both `minimum_pins` and `minimum_impressions` are met. Its observed save rate is smoothed toward the global recent baseline using `smoothing_impressions`, which reduces the influence of a small qualifying sample.
+
+The default recency window is 30 days and the default `exploration_fraction` is 0.2. `allocation_index` identifies the current recommendation opportunity. The optimizer marks an exploration opportunity when `floor((allocation_index + 1) * fraction) > floor(allocation_index * fraction)`, which allocates one exploration opportunity in every five at the default. On those opportunities, candidates on the least sampled eligible or ineligible boards receive lower `priority` values, ahead of score ordering; if all candidate boards meet sampling thresholds, the least sampled board is the fallback. Other opportunities rank by engagement adjusted score. Equal priorities and scores break ties by artwork ID. Each ranked row and board recommendation includes a deterministic explanation. This optimizer only returns candidate ordering and scores; it does not change publication plans, rights decisions, board routing, or publishability.
+
+## Operational constraints
+
+Ingestion should be scheduled with a finite date interval, an explicit record budget, and the returned continuation cursor. The API is one request per Pin, so the budget bounds Pinterest reads as well as local work. State storage replacement is idempotent, but failed reads should be retried in a later run by revisiting the corresponding publication range; there is no claim that a missing row means zero engagement.

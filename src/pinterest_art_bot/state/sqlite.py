@@ -17,7 +17,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -232,6 +232,12 @@ class SqliteStateRepository:
     ) -> list[PublicationRecord]:
         return await self._run(self._list_records_sync, states, limit)
 
+    async def list_published_records(
+        self, *, limit: int, before: tuple[str, str] | None = None
+    ) -> list[PublicationRecord]:
+        """Page published records by effective timestamp and canonical ID descending."""
+        return await self._run(self._list_published_records_sync, limit, before)
+
     async def record_dry_run_plan(
         self, artwork_id: str, run_id: str, plan_data: dict[str, Any]
     ) -> None:
@@ -333,9 +339,17 @@ class SqliteStateRepository:
         cost_limit: float,
         request_cost: float,
         max_requests: int,
+        *,
+        monthly_cost_limit: float | None = None,
     ) -> bool:
         return await self._run(
-            self._reserve_ai_sync, day, request_limit, cost_limit, request_cost, max_requests
+            self._reserve_ai_sync,
+            day,
+            request_limit,
+            cost_limit,
+            request_cost,
+            max_requests,
+            monthly_cost_limit,
         )
 
     def _reserve_ai_sync(
@@ -345,6 +359,7 @@ class SqliteStateRepository:
         cost_limit: float,
         request_cost: float,
         max_requests: int,
+        monthly_cost_limit: float | None,
     ) -> bool:
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -354,10 +369,23 @@ class SqliteStateRepository:
             row = self._conn.execute(
                 "SELECT requests,reserved_cost FROM ai_usage WHERE day=?", (day,)
             ).fetchone()
+            month_reserved = 0.0
+            if monthly_cost_limit is not None:
+                month_reserved = self._conn.execute(
+                    "SELECT COALESCE(SUM(reserved_cost),0) FROM ai_usage WHERE substr(day,1,7)=?",
+                    (day[:7],),
+                ).fetchone()[0]
             if (
                 row[0] >= min(request_limit, max_requests)
                 or cost_limit <= 0
                 or row[1] + request_cost > cost_limit
+                or (
+                    monthly_cost_limit is not None
+                    and (
+                        monthly_cost_limit <= 0
+                        or month_reserved + request_cost > monthly_cost_limit
+                    )
+                )
             ):
                 return False
             self._conn.execute(
@@ -446,6 +474,23 @@ class SqliteStateRepository:
                 "SELECT data_json FROM metric_snapshots WHERE artwork_id=?", (artwork_id,)
             )
         ]
+
+    async def recent_metric_snapshots(
+        self, start: date, end: date, *, limit: int
+    ) -> list[dict[str, Any]]:
+        if limit < 1 or start > end:
+            raise ValueError("Metric scan requires an ordered window and positive budget")
+        return await self._run(self._recent_metrics_sync, start, end, limit)
+
+    def _recent_metrics_sync(self, start: date, end: date, limit: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT data_json FROM metric_snapshots WHERE "
+            "json_extract(data_json,'$.interval_start')>=? AND "
+            "json_extract(data_json,'$.interval_end')<=? "
+            "ORDER BY json_extract(data_json,'$.observed_at') DESC, artwork_id DESC LIMIT ?",
+            (start.isoformat(), end.isoformat(), limit),
+        )
+        return [dict(json.loads(row[0])) for row in rows]
 
     async def reserve_pin_attempt(
         self, now: datetime, daily_limit: int, min_spacing_seconds: int
@@ -888,6 +933,31 @@ class SqliteStateRepository:
                 "SELECT record_json FROM publications ORDER BY updated_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
+        return [PublicationRecord.model_validate(json.loads(row["record_json"])) for row in rows]
+
+    def _list_published_records_sync(
+        self, limit: int, before: tuple[str, str] | None
+    ) -> list[PublicationRecord]:
+        timestamp = "COALESCE(published_at, updated_at)"
+        params: tuple[Any, ...] = (PublicationState.PUBLISHED.value, limit)
+        cursor_clause = ""
+        if before is not None:
+            cursor_clause = (
+                f"AND (julianday({timestamp}) < julianday(?) "
+                f"OR (julianday({timestamp}) = julianday(?) AND artwork_canonical_id < ?)) "
+            )
+            params = (
+                PublicationState.PUBLISHED.value,
+                before[0],
+                before[0],
+                before[1],
+                limit,
+            )
+        rows = self._conn.execute(
+            f"SELECT record_json FROM publications WHERE state=? {cursor_clause} "
+            f"ORDER BY julianday({timestamp}) DESC, artwork_canonical_id DESC LIMIT ?",
+            params,
+        ).fetchall()
         return [PublicationRecord.model_validate(json.loads(row["record_json"])) for row in rows]
 
     def _record_dry_run_plan_sync(

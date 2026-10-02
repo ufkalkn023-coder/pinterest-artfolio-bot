@@ -17,6 +17,8 @@ class PinterestBoard(BaseModel):
     description: str | None = None
     privacy: str = "PUBLIC"
     pin_count: int | None = None
+    owner_username: str | None = None
+    collaborator_count: int | None = Field(default=None, ge=0, strict=True)
 
 
 class PinterestPin(BaseModel):

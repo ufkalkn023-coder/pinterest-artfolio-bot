@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -31,6 +32,8 @@ class RankedCandidate(BaseModel):
     plan: DryRunPlan
     score: float = Field(ge=0.0, le=1.0)
     artist_key: str = Field(min_length=1)
+    growth_priority: int = 0
+    growth_explanation: str | None = None
     image_perceptual_hash: str | None = None
 
     @field_validator("image_perceptual_hash")
@@ -85,8 +88,15 @@ class DailyPlan(BaseModel):
 class DailyPlanner:
     """Build a deterministic daily schedule without performing I/O or writes."""
 
-    def __init__(self, policy: PlanningPolicy | None = None) -> None:
+    def __init__(
+        self,
+        policy: PlanningPolicy | None = None,
+        *,
+        rank_for_slot: Callable[[list[RankedCandidate], datetime], list[RankedCandidate]]
+        | None = None,
+    ) -> None:
         self.policy = policy or PlanningPolicy()
+        self._rank_for_slot = rank_for_slot
 
     def select(
         self,
@@ -130,9 +140,9 @@ class DailyPlanner:
                 continue
             slots.append(slot)
 
-        ranked_pool = sorted(candidates, key=lambda item: (-item.score, item.plan.artwork_id))[
-            : self.policy.candidate_pool_limit
-        ]
+        ranked_pool = sorted(
+            candidates, key=lambda item: (item.growth_priority, -item.score, item.plan.artwork_id)
+        )[: self.policy.candidate_pool_limit]
         skipped_reasons: dict[str, int] = {}
 
         def skip(reason: str) -> None:
@@ -179,9 +189,20 @@ class DailyPlanner:
             pending = eligible
             if not pending:
                 break
+            if self._rank_for_slot is not None:
+                reranked = self._rank_for_slot(pending, slots[len(selected)])
+                prior = {item.plan.artwork_id: item for item in pending}
+                if (
+                    len(reranked) != len(pending)
+                    or {item.plan.artwork_id for item in reranked} != set(prior)
+                    or any(item.plan != prior[item.plan.artwork_id].plan for item in reranked)
+                ):
+                    raise ValueError("Slot ranking must preserve all candidate plans")
+                pending = reranked
             candidate = min(
                 pending,
                 key=lambda item: (
+                    item.growth_priority,
                     board_use.get(item.plan.board_key, 0),
                     artist_use.get(item.artist_key, 0),
                     -item.score,

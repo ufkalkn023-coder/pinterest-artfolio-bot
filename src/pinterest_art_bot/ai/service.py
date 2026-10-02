@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 
 from pydantic import ValidationError
 
+from pinterest_art_bot.ai.budget import estimate_text_token_cost_usd
+from pinterest_art_bot.ai.ledger import AIBudgetLedger
 from pinterest_art_bot.ai.models import (
     ANALYSIS_VERSION,
     AnalysisRequest,
@@ -17,7 +19,7 @@ from pinterest_art_bot.ai.models import (
     SafetyVerdict,
     SourceField,
 )
-from pinterest_art_bot.ai.provider import AnalysisProvider
+from pinterest_art_bot.ai.provider import AITransientError, AnalysisProvider
 from pinterest_art_bot.boards.config import BoardsConfiguration, default_boards_config
 from pinterest_art_bot.classification.aliases import normalize_movement
 from pinterest_art_bot.classification.artists import lookup_artist_movements
@@ -39,10 +41,13 @@ class AnalysisService:
         state: StateRepository,
         settings: Settings,
         boards: BoardsConfiguration | None = None,
+        *,
+        budget_ledger: AIBudgetLedger | None = None,
     ) -> None:
         self.provider = provider
         self.state = state
         self.settings = settings
+        self.budget = budget_ledger or state
         self.boards = boards or default_boards_config()
         # Serialise cache check + request reservation, including identical images.
         self._lock = asyncio.Lock()
@@ -77,31 +82,55 @@ class AnalysisService:
                     return analysis
                 except (ValidationError, KeyError, TypeError) as error:
                     raise AnalysisSkippedError("invalid cached response") from error
-            day = datetime.now(UTC).date().isoformat()
-            reserved = await self.state.reserve_ai_budget(
-                day,
-                self.settings.ai_daily_request_limit,
-                self.settings.ai_daily_cost_limit_usd,
-                self.settings.ai_max_request_cost_usd,
-                self.settings.ai_daily_request_limit,
-            )
-            if not reserved:
-                raise AnalysisSkippedError("AI daily budget exhausted")
-            try:
-                response = await asyncio.wait_for(
-                    self.provider.analyze(request), timeout=self.settings.ai_timeout_seconds
+            response = None
+            response_day = ""
+            last_error: Exception | None = None
+            retry_limit = self.settings.ai_max_retries
+            for attempt in range(retry_limit + 1):
+                day = datetime.now(UTC).date().isoformat()
+                reserved = await self.budget.reserve_ai_budget(
+                    day,
+                    self.settings.ai_daily_request_limit,
+                    self.settings.ai_daily_cost_limit_usd,
+                    self.settings.ai_max_request_cost_usd,
+                    self.settings.ai_daily_request_limit,
+                    monthly_cost_limit=self.settings.ai_monthly_cost_limit_usd,
                 )
-            except TimeoutError as error:
-                raise AnalysisSkippedError("AI timeout") from error
-            except Exception as error:
-                # The provider boundary is operational: even an SDK's unexpected
-                # exception must skip this candidate. Cancellation still propagates.
-                raise AnalysisSkippedError("AI provider failure") from error
+                if not reserved:
+                    raise AnalysisSkippedError("AI daily or monthly budget exhausted")
+                try:
+                    response = await asyncio.wait_for(
+                        self.provider.analyze(request), timeout=self.settings.ai_timeout_seconds
+                    )
+                    await self.budget.record_ai_usage(
+                        day, response.input_tokens, response.output_tokens
+                    )
+                    response_day = day
+                    break
+                except asyncio.CancelledError:
+                    # The remote request may have run, so keep its reservation spent.
+                    await self.budget.record_ai_usage(day, None, None)
+                    raise
+                except Exception as error:
+                    last_error = error
+                    await self.budget.record_ai_usage(
+                        day,
+                        getattr(error, "input_tokens", None),
+                        getattr(error, "output_tokens", None),
+                    )
+                    retryable = isinstance(error, (AITransientError, TimeoutError))
+                    if not retryable or attempt >= retry_limit:
+                        break
+                    retry_after = getattr(error, "retry_after_seconds", None)
+                    await asyncio.sleep(min(5.0, max(0.1, retry_after or 0.1)))
+            if response is None:
+                if isinstance(last_error, TimeoutError):
+                    raise AnalysisSkippedError("AI timeout") from last_error
+                raise AnalysisSkippedError("AI provider failure") from last_error
             try:
                 analysis = ArtworkAnalysis.model_validate_json(response.payload)
             except (ValidationError, ValueError, TypeError, AttributeError) as error:
                 raise AnalysisSkippedError("malformed AI response") from error
-            await self.state.record_ai_usage(day, response.input_tokens, response.output_tokens)
             # Cache validated safe AND rejected analyses: re-evaluation below enforces
             # current policy. Invalid/provider failures are not cached.
             await self.state.save_ai_analysis(
@@ -110,6 +139,13 @@ class AnalysisService:
                     "analysis": analysis.model_dump(mode="json"),
                     "input_tokens": response.input_tokens,
                     "output_tokens": response.output_tokens,
+                    "estimated_cost_usd": estimate_text_token_cost_usd(
+                        response.input_tokens,
+                        response.output_tokens,
+                        input_cost_per_million_usd=self.settings.ai_input_cost_per_million_usd,
+                        output_cost_per_million_usd=self.settings.ai_output_cost_per_million_usd,
+                    ),
+                    "usage_day": response_day,
                 },
             )
             self.validate(analysis, request)

@@ -336,3 +336,10 @@ of the copyright holder; the placeholder Git author does not establish one.
 
 AI-assisted planning and its disabled-production activation requirements are documented
 in [the curation baseline](docs/ai-curation.md).
+
+## Integration operation
+
+Read [integration readiness and safe operation](docs/integration-readiness.md) for
+live AI budgets, GET-only board discovery, isolated Sandbox canaries, bounded
+analytics ingestion, deterministic growth guidance and SQLite backup/restore.
+Production publishing and scheduling remain OFF by default.

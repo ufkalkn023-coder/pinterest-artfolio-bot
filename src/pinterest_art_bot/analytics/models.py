@@ -18,6 +18,8 @@ class PinMetricSnapshot(BaseModel):
 
     pin_id: str = Field(min_length=1)
     artwork_id: str = Field(min_length=1)
+    board_id: str | None = None
+    provenance: str = Field(default="unknown", min_length=1)
     interval_start: date
     interval_end: date
     observed_at: datetime

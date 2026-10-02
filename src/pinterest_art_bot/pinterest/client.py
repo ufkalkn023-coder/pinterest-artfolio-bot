@@ -17,7 +17,9 @@ SAFETY INVARIANTS enforced here, not in calling code:
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from typing import Any, NoReturn, Protocol, runtime_checkable
+from urllib.parse import quote
 
 import httpx
 import structlog
@@ -75,6 +77,10 @@ class PinterestClient(Protocol):
         """
         ...
 
+    async def get_pin_analytics(self, pin_id: str, start: date, end: date) -> dict[str, Any]: ...
+
+    async def get_user_account(self) -> dict[str, Any]: ...
+
     async def create_board(self, request: CreateBoardRequest) -> PinterestBoard:
         """Create a new board. Raises PinterestAmbiguousWriteError on network failure."""
         ...
@@ -108,10 +114,16 @@ class HttpPinterestClient:
             raise PinterestAuthError(
                 "Pinterest access token is not configured (PINTEREST_ACCESS_TOKEN is empty)."
             )
+        if self._settings.pinterest_environment == "sandbox":
+            expected = "https://api-sandbox.pinterest.com/v5"
+            if self._settings.pinterest_api_base_url.rstrip("/") != expected or (
+                client is not None and str(client.base_url).rstrip("/") != expected
+            ):
+                raise ValueError("Sandbox transport endpoint must be the official Sandbox API")
         # Headers are attached per request so an injected client is never mutated
         # and can never accidentally send requests without credentials.
         self._headers = {
-            "Authorization": f"Bearer {self._settings.pinterest_access_token}",
+            "Authorization": f"Bearer {self._settings.effective_pinterest_token}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
@@ -228,6 +240,21 @@ class HttpPinterestClient:
         if not parsed or parsed[0].id != pin_id:
             raise PinterestError(f"Pinterest GET /pins/{pin_id} returned no matching Pin.")
         return parsed[0]
+
+    async def get_user_account(self) -> dict[str, Any]:
+        return await self._get_json("/user_account")
+
+    async def get_pin_analytics(self, pin_id: str, start: date, end: date) -> dict[str, Any]:
+        if not pin_id.strip() or start > end or (end - start).days > 89:
+            raise ValueError("Analytics requires a Pin ID and an ordered window up to 90 days")
+        return await self._get_json(
+            f"/pins/{quote(pin_id, safe='')}/analytics",
+            params={
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat(),
+                "metric_types": "IMPRESSION,SAVE,PIN_CLICK,OUTBOUND_CLICK",
+            },
+        )
 
     # ── Writes (single-shot, never auto-retried) ────────────────────
     async def create_board(self, request: CreateBoardRequest) -> PinterestBoard:
@@ -522,6 +549,12 @@ class StubPinterestClient:
                 return pin
         return None
 
+    async def get_user_account(self) -> dict[str, Any]:
+        return {"username": "stub"}
+
+    async def get_pin_analytics(self, pin_id: str, start: date, end: date) -> dict[str, Any]:
+        return {}
+
     def set_ambiguous_mode(self, enabled: bool = True) -> None:
         """Test helper: make writes raise PinterestAmbiguousWriteError."""
         self._should_ambiguous = enabled
@@ -546,6 +579,7 @@ class SafePinterestClient:
         settings: Settings | None = None,
     ) -> None:
         self._inner = inner
+        self._sandbox_attempts = 0
         self._settings = settings or build_settings(load_env_file=False)
 
     @property
@@ -566,6 +600,12 @@ class SafePinterestClient:
     ) -> list[PinterestPin]:
         return await self._inner.list_board_pins(board_id, limit=limit, max_pages=max_pages)
 
+    async def get_user_account(self) -> dict[str, Any]:
+        return await self._inner.get_user_account()
+
+    async def get_pin_analytics(self, pin_id: str, start: date, end: date) -> dict[str, Any]:
+        return await self._inner.get_pin_analytics(pin_id, start, end)
+
     async def create_board(self, request: CreateBoardRequest) -> PinterestBoard:
         if not self._settings.can_create_boards:
             raise ProductionWriteDisabledError(
@@ -580,6 +620,10 @@ class SafePinterestClient:
                 "Pinterest publishing is disabled (PUBLISH_TO_PINTEREST=false "
                 "or access token missing)."
             )
+        if self._settings.pinterest_environment == "sandbox":
+            if self._sandbox_attempts >= self._settings.effective_max_pins_per_run:
+                raise ProductionWriteDisabledError("Sandbox single-write cap exhausted")
+            self._sandbox_attempts += 1
         return await self._inner.create_pin(request)
 
     async def get_pin(self, pin_id: str) -> PinterestPin | None:
@@ -638,6 +682,12 @@ def _parse_boards(payload: dict[str, Any]) -> list[PinterestBoard]:
                     description=item.get("description"),
                     privacy=str(item.get("privacy", "PUBLIC")),
                     pin_count=item.get("pin_count"),
+                    collaborator_count=item.get("collaborator_count"),
+                    owner_username=(
+                        item["owner"].get("username")
+                        if isinstance(item.get("owner"), dict)
+                        else None
+                    ),
                 )
             )
         except ValidationError as error:

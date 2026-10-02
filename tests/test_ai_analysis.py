@@ -9,7 +9,11 @@ import pytest
 from pydantic import ValidationError
 
 from pinterest_art_bot.ai.models import AnalysisRequest, ArtworkAnalysis, ProviderResponse
-from pinterest_art_bot.ai.provider import AIProviderError, ChatCompletionsProvider
+from pinterest_art_bot.ai.provider import (
+    AIProviderError,
+    AITransientError,
+    ChatCompletionsProvider,
+)
 from pinterest_art_bot.ai.service import AnalysisService, AnalysisSkippedError
 from pinterest_art_bot.config.settings import Settings
 from pinterest_art_bot.domain.movement import ArtMovement
@@ -59,6 +63,7 @@ def config(**changes):
         ai_curation_enabled=True,
         ai_daily_cost_limit_usd=10,
         ai_max_request_cost_usd=0.1,
+        ai_monthly_cost_limit_usd=3,
         **changes,
     )
 
@@ -262,11 +267,11 @@ async def test_corrupt_cache_and_cancel_never_bypass_budget():
         async def analyze(self, request):
             raise asyncio.CancelledError()
 
-    service = AnalysisService(
-        Cancelled(), InMemoryStateRepository(), config(ai_daily_request_limit=1)
-    )
+    cancel_repo = InMemoryStateRepository()
+    service = AnalysisService(Cancelled(), cancel_repo, config(ai_daily_request_limit=1))
     with pytest.raises(asyncio.CancelledError):
         await service.analyze(request())
+    assert (await cancel_repo.ai_usage(datetime.now(UTC).date().isoformat()))["usage_unknown"]
     with pytest.raises(AnalysisSkippedError, match="budget"):
         await service.analyze(request())
 
@@ -278,6 +283,41 @@ async def test_unexpected_provider_error_skips_without_stopping_candidates():
     with pytest.raises(AnalysisSkippedError, match="provider") as caught:
         await service.analyze(request())
     assert "private" not in str(caught.value)
+
+
+async def test_retry_reserves_each_attempt_and_preserves_failed_attempt_usage():
+    class Flaky(FakeAI):
+        async def analyze(self, request):
+            self.calls += 1
+            if self.calls == 1:
+                raise AITransientError("rate limited", input_tokens=4, output_tokens=0)
+            return ProviderResponse(payload=json.dumps(self.data), input_tokens=10, output_tokens=8)
+
+    repo = InMemoryStateRepository()
+    service = AnalysisService(Flaky(), repo, config(ai_daily_request_limit=2, ai_max_retries=1))
+    await service.analyze(request())
+    usage = await repo.ai_usage(datetime.now(UTC).date().isoformat())
+    assert usage["requests"] == 2
+    assert usage["input_tokens"] == 14
+    assert usage["output_tokens"] == 8
+
+
+async def test_malformed_success_records_usage_before_local_validation():
+    repo = InMemoryStateRepository()
+
+    class Malformed:
+        cache_namespace = "test:malformed"
+
+        async def analyze(self, request):
+            return ProviderResponse(payload="not-json", input_tokens=6, output_tokens=3)
+
+    provider = Malformed()
+    service = AnalysisService(provider, repo, config())
+    with pytest.raises(AnalysisSkippedError, match="malformed"):
+        await service.analyze(request())
+    usage = await repo.ai_usage(datetime.now(UTC).date().isoformat())
+    assert usage["input_tokens"] == 6
+    assert usage["output_tokens"] == 3
 
 
 @pytest.mark.parametrize(

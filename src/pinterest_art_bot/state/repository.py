@@ -19,7 +19,7 @@ INVARIANT:
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol, runtime_checkable
 
 from pinterest_art_bot.domain.publication import (
@@ -155,6 +155,12 @@ class StateRepository(Protocol):
         """List records, optionally filtered by state, most recently updated first."""
         ...
 
+    async def list_published_records(
+        self, *, limit: int, before: tuple[str, str] | None = None
+    ) -> list[PublicationRecord]:
+        """Page published rows descending by (published_at or updated_at, canonical ID)."""
+        ...
+
     async def record_dry_run_plan(
         self, artwork_id: str, run_id: str, plan_data: dict[str, Any]
     ) -> None:
@@ -202,6 +208,8 @@ class StateRepository(Protocol):
         cost_limit: float,
         request_cost: float,
         max_requests: int,
+        *,
+        monthly_cost_limit: float | None = None,
     ) -> bool: ...
     async def record_ai_usage(
         self, day: str, input_tokens: int | None, output_tokens: int | None
@@ -213,6 +221,9 @@ class StateRepository(Protocol):
     ) -> bool: ...
     async def save_metric_snapshot(self, key: str, data: dict[str, Any]) -> None: ...
     async def metric_snapshots(self, artwork_id: str) -> list[dict[str, Any]]: ...
+    async def recent_metric_snapshots(
+        self, start: date, end: date, *, limit: int
+    ) -> list[dict[str, Any]]: ...
 
     async def reserve_pin_attempt(
         self, now: datetime, daily_limit: int, min_spacing_seconds: int
@@ -356,6 +367,29 @@ class InMemoryStateRepository:
             records = [r for r in records if r.state in states]
         return records[:limit]
 
+    async def list_published_records(
+        self, *, limit: int, before: tuple[str, str] | None = None
+    ) -> list[PublicationRecord]:
+        records = [r for r in self._records.values() if r.state == PublicationState.PUBLISHED]
+        records.sort(
+            key=lambda r: (
+                (r.published_at or r.updated_at).astimezone(UTC).isoformat(),
+                r.artwork_canonical_id,
+            ),
+            reverse=True,
+        )
+        if before is not None:
+            records = [
+                record
+                for record in records
+                if (
+                    (record.published_at or record.updated_at).astimezone(UTC).isoformat(),
+                    record.artwork_canonical_id,
+                )
+                < before
+            ]
+        return records[:limit]
+
     async def record_dry_run_plan(
         self, artwork_id: str, run_id: str, plan_data: dict[str, Any]
     ) -> None:
@@ -431,6 +465,8 @@ class InMemoryStateRepository:
         cost_limit: float,
         request_cost: float,
         max_requests: int,
+        *,
+        monthly_cost_limit: float | None = None,
     ) -> bool:
         usage = self._ai_usage.setdefault(
             day, {"requests": 0, "reserved_cost": 0.0, "input_tokens": 0, "output_tokens": 0}
@@ -439,6 +475,14 @@ class InMemoryStateRepository:
             return False
         if cost_limit <= 0 or usage["reserved_cost"] + request_cost > cost_limit:
             return False
+        if monthly_cost_limit is not None:
+            month_reserved = sum(
+                month_usage["reserved_cost"]
+                for month_day, month_usage in self._ai_usage.items()
+                if month_day.startswith(day[:7])
+            )
+            if monthly_cost_limit <= 0 or month_reserved + request_cost > monthly_cost_limit:
+                return False
         usage["requests"] += 1
         usage["reserved_cost"] += request_cost
         return True
@@ -474,6 +518,21 @@ class InMemoryStateRepository:
 
     async def metric_snapshots(self, artwork_id: str) -> list[dict[str, Any]]:
         return [data for data in self._metrics.values() if data["artwork_id"] == artwork_id]
+
+    async def recent_metric_snapshots(
+        self, start: date, end: date, *, limit: int
+    ) -> list[dict[str, Any]]:
+        if limit < 1 or start > end:
+            raise ValueError("Metric scan requires an ordered window and positive budget")
+        rows = [
+            row
+            for row in self._metrics.values()
+            if row.get("interval_start", "") >= start.isoformat()
+            and row.get("interval_end", "9999") <= end.isoformat()
+        ]
+        return sorted(
+            rows, key=lambda row: (row.get("observed_at", ""), row["artwork_id"]), reverse=True
+        )[:limit]
 
     async def reserve_pin_attempt(
         self, now: datetime, daily_limit: int, min_spacing_seconds: int
