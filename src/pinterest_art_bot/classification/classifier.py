@@ -23,9 +23,12 @@ from collections import defaultdict
 
 import structlog
 
-from pinterest_art_bot.classification.aliases import normalize_movement
+from pinterest_art_bot.classification.aliases import normalize_department, normalize_movement
 from pinterest_art_bot.classification.artists import lookup_artist_movements
-from pinterest_art_bot.classification.consistency import classification_conflict
+from pinterest_art_bot.classification.consistency import (
+    classification_conflict,
+    year_in_core_period,
+)
 from pinterest_art_bot.domain.artwork import Artwork
 from pinterest_art_bot.domain.movement import (
     ArtMovement,
@@ -41,6 +44,25 @@ logger = structlog.get_logger()
 HIGH_CONFIDENCE_THRESHOLD = 0.8
 MEDIUM_CONFIDENCE_THRESHOLD = 0.5
 LOW_CONFIDENCE_THRESHOLD = 0.3
+
+_STRONG_EVIDENCE_TYPES = frozenset(
+    {
+        EvidenceType.MUSEUM_MOVEMENT_FIELD,
+        EvidenceType.MUSEUM_STYLE_FIELD,
+        EvidenceType.MUSEUM_PERIOD_FIELD,
+        EvidenceType.MUSEUM_DEPARTMENT_FIELD,
+        EvidenceType.CANONICAL_ARTIST_MAPPING,
+    }
+)
+
+_EXPLICIT_OR_ARTIST_EVIDENCE_TYPES = frozenset(
+    {
+        EvidenceType.MUSEUM_MOVEMENT_FIELD,
+        EvidenceType.MUSEUM_STYLE_FIELD,
+        EvidenceType.MUSEUM_PERIOD_FIELD,
+        EvidenceType.CANONICAL_ARTIST_MAPPING,
+    }
+)
 
 
 class MovementClassifier:
@@ -73,6 +95,9 @@ class MovementClassifier:
 
         # ── Priority 2: Known artist mappings ──────────────────────
         self._examine_artist(artwork, evidence, raw_values)
+
+        # ── Priority 2b: Curatorial department fallback ────────────
+        self._examine_department(artwork, evidence, raw_values)
 
         # ── Priority 3: Date range heuristics ──────────────────────
         self._examine_date_range(artwork, evidence)
@@ -209,6 +234,31 @@ class MovementClassifier:
                     )
                 )
 
+    def _examine_department(
+        self,
+        artwork: Artwork,
+        evidence: list[ClassificationEvidence],
+        raw_values: list[str],
+    ) -> None:
+        """Fallback: map curatorial department when no artist or explicit field matched."""
+        if not artwork.department or artwork.year_start is None:
+            return
+        if any(ev.evidence_type in _EXPLICIT_OR_ARTIST_EVIDENCE_TYPES for ev in evidence):
+            return
+        movement = normalize_department(artwork.department, artwork.year_start)
+        if movement is None:
+            return
+        raw_values.append(f"department:{artwork.department}")
+        evidence.append(
+            ClassificationEvidence(
+                evidence_type=EvidenceType.MUSEUM_DEPARTMENT_FIELD,
+                raw_value=artwork.department,
+                normalized_to=movement,
+                weight=0.75,
+                note=f"Curatorial department '{artwork.department}' for year {artwork.year_start}.",
+            )
+        )
+
     def _examine_date_range(
         self,
         artwork: Artwork,
@@ -216,12 +266,41 @@ class MovementClassifier:
     ) -> None:
         """Priority 3: Date-based heuristic (low weight, never definitive).
 
-        Date alone is NOT proof of movement. This provides only a weak hint.
+        Corroborates a movement already proposed by strong evidence when the
+        artwork's year falls within that movement's core active period;
+        otherwise falls back to a coarse bucket so temporal mismatches remain
+        visible. Date alone is NOT proof of movement.
         """
         if artwork.year_start is None:
             return
 
         year = artwork.year_start
+        strong_scores: dict[ArtMovement, float] = defaultdict(float)
+        for item in evidence:
+            if (
+                item.evidence_type in _STRONG_EVIDENCE_TYPES
+                and item.normalized_to != ArtMovement.UNCLASSIFIED
+            ):
+                strong_scores[item.normalized_to] += item.weight
+
+        for proposed_movement, _ in sorted(
+            strong_scores.items(), key=lambda pair: pair[1], reverse=True
+        ):
+            if year_in_core_period(proposed_movement, year):
+                evidence.append(
+                    ClassificationEvidence(
+                        evidence_type=EvidenceType.DATE_RANGE_HEURISTIC,
+                        raw_value=str(year),
+                        normalized_to=proposed_movement,
+                        weight=0.2,
+                        note=(
+                            f"Date heuristic corroborates {proposed_movement.value} "
+                            f"for year {year}."
+                        ),
+                    )
+                )
+                return
+
         movement = self._date_to_broad_movement(year)
         if movement and movement != ArtMovement.UNCLASSIFIED:
             evidence.append(
@@ -311,15 +390,7 @@ class MovementClassifier:
             ev.evidence_type for ev in evidence if ev.normalized_to == primary
         }
         is_date_only = primary_evidence_types == {EvidenceType.DATE_RANGE_HEURISTIC}
-        has_strong_evidence = bool(
-            primary_evidence_types
-            & {
-                EvidenceType.MUSEUM_MOVEMENT_FIELD,
-                EvidenceType.MUSEUM_STYLE_FIELD,
-                EvidenceType.MUSEUM_PERIOD_FIELD,
-                EvidenceType.CANONICAL_ARTIST_MAPPING,
-            }
-        )
+        has_strong_evidence = bool(primary_evidence_types & _STRONG_EVIDENCE_TYPES)
 
         if is_date_only:
             # INVARIANT: Date range heuristics alone can NEVER produce HIGH or MEDIUM confidence.

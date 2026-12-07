@@ -77,6 +77,8 @@ class PinComposer:
         alt_text_max_length: int = DEFAULT_PIN_ALT_TEXT_MAX_LENGTH,
         text_config: PinTextConfig | None = None,
         extra_keywords: list[str] | None = None,
+        destination_url: str | None = None,
+        call_to_action: str | None = None,
     ) -> None:
         self._title_limit = title_max_length
         self._description_limit = description_max_length
@@ -84,6 +86,10 @@ class PinComposer:
         # No configuration means the built-in copy, not empty copy.
         self._text_config = text_config or load_pin_templates(None)
         self._extra_keywords = extra_keywords or []
+        dest = destination_url.strip() if destination_url else ""
+        self._destination_url = dest or None
+        cta = sanitize(call_to_action) if call_to_action else ""
+        self._call_to_action = cta or None
 
     @property
     def limits(self) -> dict[str, int]:
@@ -93,6 +99,9 @@ class PinComposer:
             "description": self._description_limit,
             "alt_text": self._alt_limit,
         }
+
+    def _effective_link(self, artwork: Artwork) -> str | None:
+        return self._destination_url or artwork.museum_object_url
 
     def compose(
         self,
@@ -105,7 +114,7 @@ class PinComposer:
         return PinMetadata(
             title=self.build_title(artwork, movement_name, board_target),
             description=self.build_description(artwork, movement_name, rights, board_target),
-            link=artwork.museum_object_url,
+            link=self._effective_link(artwork),
             alt_text=self.build_alt_text(artwork),
             board_target=board_target,
         )
@@ -137,21 +146,29 @@ class PinComposer:
             CopyField.MOVEMENT: f"Movement: {movement}",
         }
         body = sanitize("\n".join(values[field] for field in analysis.description_fields))
-        disclosure = sanitize("\n".join(self._license_lines(artwork, rights)))
-        if rights.requires_attribution and rights.attribution_text:
-            disclosure += f"\nCredit: {rights.attribution_text}"
+        limit = min(self._description_limit, 800) if self._description_limit > 0 else 800
+        disclosure_short, disclosure_full = self._disclosure_blocks(artwork, rights)
         # Keep complete factual copy and disclosure, or reject the candidate.
         # Truncation could remove the identifying artist or museum.
-        description = f"{body}\n{disclosure}"
+        if len(f"{body}\n{disclosure_full}") <= limit:
+            disclosure = disclosure_full
+        elif len(f"{body}\n{disclosure_short}") <= limit:
+            disclosure = disclosure_short
+        else:
+            raise ValueError("AI-selected description exceeds Pinterest limit")
+        fitted_cta = ""
+        if self._call_to_action:
+            max_cta = limit - (len(body) + 1 + len(disclosure)) - 1
+            if max_cta >= 2:
+                fitted_cta = truncate(self._call_to_action, max_cta)
+        description = "\n".join(part for part in (body, fitted_cta, disclosure) if part)
         title = sanitize(title)
         if not title or len(title) > min(self._title_limit, 100):
             raise ValueError("AI-selected title exceeds Pinterest limit")
-        if len(description) > min(self._description_limit, 800):
-            raise ValueError("AI-selected description exceeds Pinterest limit")
         return PinMetadata(
             title=title,
             description=description,
-            link=artwork.museum_object_url,
+            link=self._effective_link(artwork),
             alt_text=self.build_alt_text(artwork),
             board_target=board,
         )
@@ -224,14 +241,48 @@ class PinComposer:
         rights: RightsEvaluation,
         board_target: BoardTarget | None = None,
     ) -> str:
-        """Build the Pin description: templated copy plus licence disclosure.
+        """Build the Pin description: templated copy, optional CTA, and licence disclosure.
 
         The licence block is always appended, whatever the template says, so a
-        copy change can never drop a disclosure.
+        copy change can never drop a disclosure. When the link destination is
+        overridden, a source attribution line is included in the disclosure block.
         """
         context = self.build_context(artwork, movement_name, board_target)
-        body = self._renderer(movement_name, board_target).render_description(context)
+        body = sanitize(self._renderer(movement_name, board_target).render_description(context))
+        cta = self._call_to_action or ""
+        disclosure_short, disclosure_full = self._disclosure_blocks(artwork, rights)
 
+        if self._description_limit <= 0:
+            return "\n".join(part for part in (body, cta, disclosure_full) if part)
+
+        if len(disclosure_short) > self._description_limit:
+            raise ValueError("Pin description limit cannot fit the complete licence disclosure.")
+
+        disclosure = (
+            disclosure_full if len(disclosure_full) <= self._description_limit else disclosure_short
+        )
+
+        fitted_body = ""
+        if body:
+            max_body = self._description_limit - len(disclosure) - 1
+            if max_body > 0:
+                fitted_body = truncate(body, max_body)
+
+        fitted_cta = ""
+        if cta:
+            used = len(disclosure) + (len(fitted_body) + 1 if fitted_body else 0)
+            max_cta = self._description_limit - used - 1
+            if max_cta >= 2:
+                fitted_cta = truncate(cta, max_cta)
+
+        return "\n".join(part for part in (fitted_body, fitted_cta, disclosure) if part)
+
+    def _disclosure_blocks(
+        self,
+        artwork: Artwork,
+        rights: RightsEvaluation,
+    ) -> tuple[str, str]:
+        """Return (short_disclosure, full_disclosure_with_source_url)."""
         lines = self._license_lines(artwork, rights)
 
         if rights.requires_attribution:
@@ -243,17 +294,20 @@ class PinComposer:
                 # but a Pin must never imply unattributed reuse.
                 lines.append("Credit: not stated by the source museum")
 
-        disclosure = sanitize("\n".join(lines))
-        body = sanitize(body)
-        if self._description_limit > 0:
-            if len(disclosure) > self._description_limit:
-                raise ValueError(
-                    "Pin description limit cannot fit the complete licence disclosure."
-                )
-            remaining = self._description_limit - len(disclosure) - 1
-            # truncate() treats zero as unlimited, so handle no room explicitly.
-            body = truncate(body, remaining) if remaining > 0 else ""
-        return f"{body}\n{disclosure}" if body else disclosure
+        if not self._destination_url:
+            base = sanitize("\n".join(lines))
+            return base, base
+
+        short_source = f"Source: {artwork.museum_name}"
+        full_source = (
+            f"Source: {artwork.museum_name} ({artwork.museum_object_url})"
+            if artwork.museum_object_url
+            else short_source
+        )
+        return (
+            sanitize("\n".join([*lines, short_source])),
+            sanitize("\n".join([*lines, full_source])),
+        )
 
     def _license_lines(
         self,

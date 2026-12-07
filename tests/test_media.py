@@ -1,6 +1,8 @@
+import httpx
 import pytest
 
 from pinterest_art_bot.media.validation import MediaRequirements, MediaValidator
+from tests.conftest import make_test_jpeg
 
 
 class TestMediaValidator:
@@ -167,3 +169,114 @@ class TestDownloadAndValidate:
 
         assert res.is_valid is False
         assert any("404" in issue for issue in res.issues)
+
+
+class TestImageDownloadResilience:
+    """A transient CDN failure must not discard an otherwise valid artwork."""
+
+    @pytest.mark.asyncio
+    async def test_retries_transient_status_then_succeeds(self):
+        calls = 0
+        payload = make_test_jpeg()
+
+        def handler(request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(503, content=b"busy")
+            return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=payload)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            validator = MediaValidator(
+                max_retries=1, initial_backoff_seconds=0, max_backoff_seconds=0
+            )
+            result = await validator.download_and_validate(
+                "https://example.com/art.jpg", client=client
+            )
+
+        assert result.is_valid is True
+        assert calls == 2
+
+    @pytest.mark.asyncio
+    async def test_does_not_retry_a_stable_403(self):
+        calls = 0
+
+        def handler(request):
+            nonlocal calls
+            calls += 1
+            return httpx.Response(403, content=b"forbidden")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            validator = MediaValidator(
+                max_retries=3, initial_backoff_seconds=0, max_backoff_seconds=0
+            )
+            result = await validator.download_and_validate(
+                "https://example.com/blocked.jpg", client=client
+            )
+
+        assert result.is_valid is False
+        assert calls == 1
+        assert any("403" in issue for issue in result.issues)
+
+    @pytest.mark.asyncio
+    async def test_gives_up_after_the_retry_budget(self):
+        calls = 0
+
+        def handler(request):
+            nonlocal calls
+            calls += 1
+            return httpx.Response(503, content=b"busy")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            validator = MediaValidator(
+                max_retries=2, initial_backoff_seconds=0, max_backoff_seconds=0
+            )
+            result = await validator.download_and_validate(
+                "https://example.com/down.jpg", client=client
+            )
+
+        assert result.is_valid is False
+        assert calls == 3
+        assert any("503" in issue for issue in result.issues)
+
+    @pytest.mark.asyncio
+    async def test_retries_transport_errors(self):
+        calls = 0
+        payload = make_test_jpeg()
+
+        def handler(request):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise httpx.ConnectError("connection reset", request=request)
+            return httpx.Response(200, headers={"Content-Type": "image/jpeg"}, content=payload)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            validator = MediaValidator(
+                max_retries=1, initial_backoff_seconds=0, max_backoff_seconds=0
+            )
+            result = await validator.download_and_validate(
+                "https://example.com/art.jpg", client=client
+            )
+
+        assert result.is_valid is True
+        assert calls == 2
+
+    @pytest.mark.asyncio
+    async def test_malformed_content_length_does_not_crash(self):
+        payload = make_test_jpeg()
+
+        def handler(request):
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "image/jpeg", "Content-Length": "not-a-number"},
+                content=payload,
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            validator = MediaValidator()
+            result = await validator.download_and_validate(
+                "https://example.com/art.jpg", client=client
+            )
+
+        assert result.is_valid is True

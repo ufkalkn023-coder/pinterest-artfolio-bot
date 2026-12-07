@@ -21,6 +21,7 @@ _IMPRESSIONISM_FAMILY = {
 
 # Broad plausible creation-year intervals. A 100-year margin absorbs dating
 # uncertainty; intervals are intentionally permissive and never classify alone.
+# Used ONLY for conflict/rejection checks, NOT for corroborating a movement.
 _DATE_INTERVALS: dict[ArtMovement, tuple[int, int]] = {
     ArtMovement.ANCIENT: (-3500, 600),
     ArtMovement.MEDIEVAL: (400, 1600),
@@ -57,6 +58,56 @@ _DATE_INTERVALS: dict[ArtMovement, tuple[int, int]] = {
     ArtMovement.MODERNISM: (1850, 2000),
     ArtMovement.CONTEMPORARY: (1940, 2100),
 }
+
+# Core active periods for corroborating strongly proposed movements.
+# Unlike _DATE_INTERVALS (which add a 100-year margin for conflict rejection),
+# _CORE_PERIODS span only each movement's documented active period including
+# its main late practitioners, with no extra margin.
+_CORE_PERIODS: dict[ArtMovement, tuple[int, int]] = {
+    ArtMovement.ANCIENT: (-3500, 500),
+    ArtMovement.MEDIEVAL: (500, 1450),
+    ArtMovement.GOTHIC: (1140, 1500),
+    ArtMovement.BYZANTINE: (330, 1453),
+    ArtMovement.EARLY_RENAISSANCE: (1400, 1500),
+    ArtMovement.RENAISSANCE: (1400, 1600),
+    ArtMovement.HIGH_RENAISSANCE: (1490, 1540),
+    ArtMovement.NORTHERN_RENAISSANCE: (1420, 1580),
+    ArtMovement.MANNERISM: (1520, 1615),
+    ArtMovement.BAROQUE: (1600, 1750),
+    ArtMovement.ROCOCO: (1715, 1790),
+    ArtMovement.NEOCLASSICISM: (1760, 1835),
+    ArtMovement.ROMANTICISM: (1790, 1880),
+    ArtMovement.REALISM: (1830, 1910),
+    ArtMovement.IMPRESSIONISM: (1865, 1926),
+    ArtMovement.POST_IMPRESSIONISM: (1885, 1910),
+    ArtMovement.NEO_IMPRESSIONISM: (1884, 1910),
+    ArtMovement.SYMBOLISM: (1880, 1915),
+    ArtMovement.ART_NOUVEAU: (1890, 1914),
+    ArtMovement.ARTS_AND_CRAFTS: (1860, 1920),
+    ArtMovement.EXPRESSIONISM: (1905, 1935),
+    ArtMovement.FAUVISM: (1905, 1910),
+    ArtMovement.CUBISM: (1907, 1925),
+    ArtMovement.FUTURISM: (1909, 1930),
+    ArtMovement.CONSTRUCTIVISM: (1913, 1935),
+    ArtMovement.DADA: (1916, 1924),
+    ArtMovement.SURREALISM: (1924, 1966),
+    ArtMovement.ART_DECO: (1920, 1940),
+    ArtMovement.ABSTRACT_EXPRESSIONISM: (1943, 1965),
+    ArtMovement.POP_ART: (1955, 1975),
+    ArtMovement.MINIMALISM: (1960, 1980),
+    ArtMovement.OP_ART: (1960, 1975),
+    ArtMovement.MODERNISM: (1880, 1970),
+    ArtMovement.CONTEMPORARY: (1965, 2100),
+}
+
+
+def year_in_core_period(movement: ArtMovement, year: int) -> bool:
+    """Return True if ``year`` falls within ``movement``'s core active period."""
+    bounds = _CORE_PERIODS.get(movement)
+    if bounds is None:
+        return False
+    start, end = bounds
+    return start <= year <= end
 
 
 def _compatible(left: ArtMovement, right: ArtMovement) -> bool:

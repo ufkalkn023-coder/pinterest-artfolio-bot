@@ -147,6 +147,18 @@ class TestClevelandAdapter:
         assert captured["limit"] == "3"
         assert captured["skip"] == "6"
 
+    async def test_discover_requests_painting_type(self):
+        captured = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            captured.update(dict(request.url.params))
+            return httpx.Response(200, json=CLEVELAND_PAYLOAD)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            await ClevelandMuseumProvider(http).discover(page_size=2, offset=0)
+
+        assert captured["type"] == "Painting"
+
     async def test_unknown_rights_stay_unknown(self):
         payload = {
             "data": [

@@ -6,7 +6,7 @@ from pinterest_art_bot.classification.aliases import get_all_aliases, normalize_
 from pinterest_art_bot.classification.artists import lookup_artist_movements
 from pinterest_art_bot.classification.classifier import MovementClassifier
 from pinterest_art_bot.domain.artwork import Artwork, ArtworkIdentity
-from pinterest_art_bot.domain.movement import ArtMovement, ConfidenceLevel
+from pinterest_art_bot.domain.movement import ArtMovement, ConfidenceLevel, EvidenceType
 
 
 class TestMovementNormalization:
@@ -309,6 +309,44 @@ class TestArtistNameNormalization:
     def test_unknown_artists_return_none(self, raw):
         assert lookup_artist_movements(raw) is None
 
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("William Merritt Chase (American, 1849\u20131916)", ArtMovement.IMPRESSIONISM),
+            ("George Bellows (American, 1882\u20131925)", ArtMovement.REALISM),
+            ("Frederic Edwin Church (American, 1826\u20131900)", ArtMovement.ROMANTICISM),
+            ("Thomas Cole (American, born England,1801\u20131848)", ArtMovement.ROMANTICISM),
+            ("John Sloan (American, 1871\u20131951)", ArtMovement.REALISM),
+            ("Lorenzo Lotto (Italian, 1480\u20131556)", ArtMovement.HIGH_RENAISSANCE),
+            ("Lucas Cranach the Elder (German, 1472\u20131553)", ArtMovement.NORTHERN_RENAISSANCE),
+            ("Nicolas Poussin (French, 1594\u20131665)", ArtMovement.BAROQUE),
+            ("Willem Kalf (Dutch, 1619\u20131693)", ArtMovement.BAROQUE),
+            (
+                "Charles Willson Peale (American, born The Thirteen Colonies, 1741\u20131827)",
+                ArtMovement.NEOCLASSICISM,
+            ),
+        ],
+    )
+    def test_cleveland_artists_resolve(self, raw: str, expected: ArtMovement):
+        movements = lookup_artist_movements(raw)
+        assert movements is not None
+        assert movements[0] == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "Albert Pinkham Ryder (American, 1847\u20131917)",
+            "Charles Sheeler (American, 1883\u20131965)",
+            "John James Audubon (American, born Haiti, 1785\u20131851)",
+            "Henri Rousseau (French, 1844\u20131910)",
+            "George Inness (American, 1825\u20131894)",
+            "William Sidney Mount (American, 1807\u20131868)",
+        ],
+    )
+    def test_omitted_cleveland_artists_return_none(self, raw: str):
+        """Ambiguous or unrepresented movements are deliberately omitted."""
+        assert lookup_artist_movements(raw) is None
+
     def test_every_key_is_canonical(self):
         """Source keys must already be normalized so lookups cannot miss."""
         from pinterest_art_bot.classification.artists import ARTIST_MOVEMENTS, _key
@@ -488,3 +526,272 @@ class TestOldMasterAttributionsClearTheAutoRouteBar:
 
         result = MovementClassifier().classify(self._artwork("Zzz Unknown Artisan", 1500, 1510))
         assert result.confidence_level != ConfidenceLevel.HIGH
+
+
+class TestDateCorroboration:
+    """Date heuristics corroborate strongly proposed movements within core periods."""
+
+    def _artwork(
+        self,
+        artist: str | None,
+        year_start: int,
+        *,
+        style_raw: str | None = None,
+    ) -> Artwork:
+        return Artwork(
+            identity=ArtworkIdentity(source="cma", source_object_id=f"{artist}:{year_start}"),
+            museum_name="Cleveland Museum of Art",
+            title="Test Work",
+            artist_name=artist,
+            year_start=year_start,
+            style_raw=style_raw,
+            public_domain=True,
+        )
+
+    @pytest.mark.parametrize(
+        ("artist", "year", "expected"),
+        [
+            ("Claude Monet", 1868, ArtMovement.IMPRESSIONISM),
+            ("Vincent van Gogh", 1890, ArtMovement.POST_IMPRESSIONISM),
+            ("Andrea del Sarto", 1522, ArtMovement.HIGH_RENAISSANCE),
+            ("Jacques-Louis David", 1817, ArtMovement.NEOCLASSICISM),
+        ],
+    )
+    def test_core_period_corroboration_reaches_high(
+        self, artist: str, year: int, expected: ArtMovement
+    ):
+        from pinterest_art_bot.domain.movement import EvidenceType
+
+        result = MovementClassifier().classify(self._artwork(artist, year))
+        assert result.primary_movement == expected
+        assert result.confidence_level == ConfidenceLevel.HIGH
+        assert result.confidence >= 0.8
+        assert result.is_auto_publishable is True
+        date_ev = [
+            e for e in result.evidence if e.evidence_type == EvidenceType.DATE_RANGE_HEURISTIC
+        ]
+        assert len(date_ev) == 1
+        assert date_ev[0].normalized_to == expected
+
+    def test_baroque_artist_with_out_of_core_year_stays_below_high(self):
+        result = MovementClassifier().classify(self._artwork("Rembrandt", 1850))
+        assert result.primary_movement == ArtMovement.BAROQUE
+        assert result.confidence_level != ConfidenceLevel.HIGH
+        assert result.confidence < 0.8
+        assert result.is_auto_publishable is False
+
+    def test_date_only_artwork_stays_low_or_none(self):
+        result = MovementClassifier().classify(self._artwork(None, 1868))
+        assert result.confidence_level in (ConfidenceLevel.LOW, ConfidenceLevel.NONE)
+        assert result.confidence <= 0.35
+        assert result.is_auto_publishable is False
+
+    def test_two_movement_artist_does_not_jump_to_high_from_date_alone(self):
+        # Pablo Picasso maps to [CUBISM, MODERNISM]; date corroborates only the
+        # highest-weighted matching movement (0.95 / 1.35 = 0.704 -> MEDIUM).
+        result = MovementClassifier().classify(self._artwork("Pablo Picasso", 1915))
+        assert result.primary_movement == ArtMovement.CUBISM
+        assert result.confidence_level == ConfidenceLevel.MEDIUM
+        assert result.confidence < 0.8
+        assert result.is_auto_publishable is False
+
+        # Explicit museum style metadata plus artist and date justifies HIGH.
+        corroborated = MovementClassifier().classify(
+            self._artwork("Pablo Picasso", 1915, style_raw="Cubism")
+        )
+        assert corroborated.primary_movement == ArtMovement.CUBISM
+        assert corroborated.confidence_level == ConfidenceLevel.HIGH
+
+    def test_year_in_core_period_helper(self):
+        from pinterest_art_bot.classification.consistency import year_in_core_period
+
+        assert year_in_core_period(ArtMovement.IMPRESSIONISM, 1868) is True
+        assert year_in_core_period(ArtMovement.BAROQUE, 1850) is False
+        assert year_in_core_period(ArtMovement.UNCLASSIFIED, 1900) is False
+
+
+class TestMuseumDryRunArtistMappings:
+    """Mappings and intentional omissions from Cleveland and Met dry-runs."""
+
+    @pytest.mark.parametrize(
+        ("artist_name", "expected"),
+        [
+            ("Claus de Werve (Netherlandish, 1380\u20131439)", [ArtMovement.GOTHIC]),
+            ("Arnold Böcklin (Swiss, 1827\u20131901)", [ArtMovement.SYMBOLISM]),
+            ("Albert Bouts (Netherlandish, 1451/55\u20131549)", [ArtMovement.NORTHERN_RENAISSANCE]),
+            ("Robert S. Duncanson (American, 1821\u20131872)", [ArtMovement.ROMANTICISM]),
+            (
+                "Tilman Riemenschneider (German, active Würzburg, c. 1460\u20131531)",
+                [ArtMovement.GOTHIC, ArtMovement.NORTHERN_RENAISSANCE],
+            ),
+            ("Georges de La Tour (French, 1593\u20131652)", [ArtMovement.BAROQUE]),
+            (
+                "Maerten van Heemskerck (Dutch, 1498\u20131574)",
+                [ArtMovement.NORTHERN_RENAISSANCE, ArtMovement.MANNERISM],
+            ),
+            ("Jean de la Huerta (Spanish, active Burgundy, 1431\u201362)", [ArtMovement.GOTHIC]),
+            ("Jean Baptiste Camille Corot (French, 1796\u20131875)", [ArtMovement.REALISM]),
+            ("Emanuel de Witte (Dutch, c. 1617\u20131692)", [ArtMovement.BAROQUE]),
+            ("Anne Vallayer-Coster (French, 1744\u20131818)", [ArtMovement.ROCOCO]),
+            ("Filippino Lippi (Italian, c. 1457\u20131504)", [ArtMovement.EARLY_RENAISSANCE]),
+            (
+                "Albert Bierstadt (American, born Prussia [now Germany], 1830\u20131902)",
+                [ArtMovement.ROMANTICISM],
+            ),
+            ("Joseph Marie Vien", [ArtMovement.NEOCLASSICISM]),
+            (
+                "Ivan Konstantinovich Aivazovsky (Hovhannes Aivazian)",
+                [ArtMovement.ROMANTICISM],
+            ),
+            ("Miguel Alcañiz (or Miquel Alcanyís)", [ArtMovement.GOTHIC]),
+            ("Jacopo Amigoni", [ArtMovement.ROCOCO]),
+            ("Zanobi Strozzi", [ArtMovement.EARLY_RENAISSANCE]),
+            (
+                "Antonello da Messina (Antonello di Giovanni d'Antonio)",
+                [ArtMovement.EARLY_RENAISSANCE],
+            ),
+            (
+                "Antoniazzo Romano (Antonio di Benedetto Aquilio)",
+                [ArtMovement.EARLY_RENAISSANCE],
+            ),
+        ],
+    )
+    def test_added_museum_artists_resolve(self, artist_name: str, expected: list[ArtMovement]):
+        assert lookup_artist_movements(artist_name) == expected
+
+    @pytest.mark.parametrize(
+        "artist_name",
+        [
+            "Carlo Bugatti (Italian, 1856\u20131940)",
+            "Policoro Painter (South Italian, Lucanian, active c. 400 BCE)",
+            "Giovanni Paolo Panini (Italian, 1691\u20131765)",
+            "Friedrich Amerling (Austrian, 1803\u20131887)",
+            "Master of the First Prayerbook of Maximillian (Flemish, c. 1444\u20131519)",
+            "Joshua Reynolds (British, 1723\u20131792)",
+            "Auguste Rodin (French, 1840\u20131917)",
+            "Zhu Bishan (Chinese, c. 1300\u2013after 1362)",
+        ],
+    )
+    def test_omitted_museum_artists_return_none(self, artist_name: str):
+        assert lookup_artist_movements(artist_name) is None
+
+    @pytest.mark.parametrize(
+        ("artist_name", "expected"),
+        [
+            ("Salvator Rosa (Italian, 1615\u20131673)", [ArtMovement.BAROQUE]),
+            (
+                "Juan de Flandes (Netherlandish, c. 1460\u20131519)",
+                [ArtMovement.NORTHERN_RENAISSANCE],
+            ),
+            ("George Luks (American, 1866\u20131933)", [ArtMovement.REALISM]),
+            ("No\u00ebl Nicolas Coypel (French, 1690\u20131734)", [ArtMovement.ROCOCO]),
+            ("\u00c9douard Vuillard (French, 1868\u20131940)", [ArtMovement.POST_IMPRESSIONISM]),
+            ("Charles Meynier (French, 1768\u20131832)", [ArtMovement.NEOCLASSICISM]),
+        ],
+    )
+    def test_added_cleveland_painting_artists_resolve(
+        self, artist_name: str, expected: list[ArtMovement]
+    ):
+        assert lookup_artist_movements(artist_name) == expected
+
+    @pytest.mark.parametrize(
+        "artist_name",
+        [
+            "Rockwell Kent (American, 1882\u20131971)",
+            "Joseph Badger (American, born The Thirteen Colonies, 1708\u20131765)",
+            "Master of the Schl\u00e4gl Altarpiece (German)",
+            "Robert Feke (American, born The Thirteen Colonies, c. 1707\u2013c. 1752)",
+        ],
+    )
+    def test_omitted_cleveland_painting_artists_return_none(self, artist_name: str):
+        assert lookup_artist_movements(artist_name) is None
+
+
+class TestDepartmentAndCorePeriodClassification:
+    """Department fallback evidence and expanded _CORE_PERIODS boundaries."""
+
+    @staticmethod
+    def _artwork(
+        *,
+        artist_name: str | None = None,
+        department: str | None = None,
+        year_start: int | None = None,
+    ) -> Artwork:
+        return Artwork(
+            identity=ArtworkIdentity(source="cleveland", source_object_id="1"),
+            title="Test Work",
+            artist_name=artist_name,
+            department=department,
+            year_start=year_start,
+            museum_name="Cleveland Museum of Art",
+        )
+
+    def test_anonymous_medieval_department_1350_is_high(self):
+        result = MovementClassifier().classify(
+            self._artwork(artist_name=None, department="Medieval Art", year_start=1350)
+        )
+        assert result.primary_movement == ArtMovement.MEDIEVAL
+        assert result.confidence_level == ConfidenceLevel.HIGH
+        dept_ev = [
+            ev for ev in result.evidence if ev.evidence_type == EvidenceType.MUSEUM_DEPARTMENT_FIELD
+        ]
+        assert len(dept_ev) == 1
+        assert dept_ev[0].weight == 0.75
+        assert dept_ev[0].note is not None
+        assert "Medieval Art" in dept_ev[0].note
+        assert "1350" in dept_ev[0].note
+
+    def test_medieval_department_1488_adds_no_department_evidence(self):
+        result = MovementClassifier().classify(
+            self._artwork(artist_name=None, department="Medieval Art", year_start=1488)
+        )
+        assert not any(
+            ev.evidence_type == EvidenceType.MUSEUM_DEPARTMENT_FIELD for ev in result.evidence
+        )
+
+    def test_department_evidence_ignored_when_artist_mapping_exists(self):
+        result = MovementClassifier().classify(
+            self._artwork(
+                artist_name="Claus de Werve (Netherlandish, 1380\u20131439)",
+                department="Medieval Art",
+                year_start=1395,
+            )
+        )
+        assert not any(
+            ev.evidence_type == EvidenceType.MUSEUM_DEPARTMENT_FIELD for ev in result.evidence
+        )
+        assert result.primary_movement == ArtMovement.GOTHIC
+
+    def test_corot_1830_is_high_realism(self):
+        result = MovementClassifier().classify(
+            self._artwork(
+                artist_name="Jean Baptiste Camille Corot (French, 1796\u20131875)",
+                year_start=1830,
+            )
+        )
+        assert result.primary_movement == ArtMovement.REALISM
+        assert result.confidence_level == ConfidenceLevel.HIGH
+
+    def test_bierstadt_1866_is_high_romanticism(self):
+        artist = "Albert Bierstadt (American, born Prussia [now Germany], 1830\u20131902)"
+        result = MovementClassifier().classify(
+            self._artwork(
+                artist_name=artist,
+                year_start=1866,
+            )
+        )
+        assert result.primary_movement == ArtMovement.ROMANTICISM
+        assert result.confidence_level == ConfidenceLevel.HIGH
+
+    def test_baroque_artist_1850_stays_below_high(self):
+        result = MovementClassifier().classify(
+            self._artwork(artist_name="Rembrandt", year_start=1850)
+        )
+        assert result.primary_movement == ArtMovement.BAROQUE
+        assert result.confidence_level != ConfidenceLevel.HIGH
+        assert result.confidence < 0.8
+
+    def test_date_only_stays_low_or_none(self):
+        result = MovementClassifier().classify(self._artwork(artist_name=None, year_start=1350))
+        assert result.confidence_level in (ConfidenceLevel.LOW, ConfidenceLevel.NONE)
+        assert result.confidence <= 0.35

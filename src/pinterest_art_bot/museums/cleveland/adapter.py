@@ -28,6 +28,9 @@ logger = structlog.get_logger()
 
 CLEVELAND_BASE_URL = "https://openaccess-api.clevelandart.org/api/artworks"
 CLEVELAND_ARTWORK_URL = "https://www.clevelandart.org/art"
+# Restrict discovery to paintings so non-Western/decorative objects
+# (sculpture, jade, silver, furniture, textiles) are not fetched in bulk.
+CLEVELAND_DISCOVERY_TYPE = "Painting"
 
 
 class ClevelandMuseumProvider(MuseumProvider):
@@ -56,10 +59,11 @@ class ClevelandMuseumProvider(MuseumProvider):
         cursor: str | None = None,
         offset: int | None = None,
     ) -> DiscoveryPage:
-        """Discover open-access artworks with images."""
+        """Discover open-access paintings with images."""
         params: dict[str, str] = {
             "has_image": "1",
             "cc0": "1",
+            "type": CLEVELAND_DISCOVERY_TYPE,
             "limit": str(page_size),
             "skip": str(int(offset or 0)),
         }

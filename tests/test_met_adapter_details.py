@@ -116,7 +116,7 @@ class TestMetDiscovery:
         }
 
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/search"):
+            if request.url.path.endswith("/v1.1/search"):
                 return httpx.Response(200, json={"objectIDs": [1, 2, 3], "total": 3})
             obj_id = request.url.path.rsplit("/", 1)[-1]
             return httpx.Response(200, json=objects[obj_id])
@@ -134,7 +134,7 @@ class TestMetDiscovery:
         from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
 
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/search"):
+            if request.url.path.endswith("/v1.1/search"):
                 return httpx.Response(200, json={"objectIDs": list(range(1, 11)), "total": 10})
             obj_id = request.url.path.rsplit("/", 1)[-1]
             return httpx.Response(
@@ -155,7 +155,7 @@ class TestMetDiscovery:
         calls: list[dict] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/search"):
+            if request.url.path.endswith("/v1.1/search"):
                 calls.append(dict(request.url.params))
                 return httpx.Response(200, json={"objectIDs": [436535], "total": 1})
             return httpx.Response(200, json=OBJECT_PAYLOAD)
@@ -174,6 +174,8 @@ class TestMetDiscovery:
         assert calls[0]["q"] == "van gogh"
         assert calls[0]["isPublicDomain"] == "true"
         assert calls[0]["hasImages"] == "true"
+        assert calls[0]["limit"] == "5"
+        assert calls[0]["offset"] == "0"
 
     async def test_search_without_query_uses_wildcard(self):
         from pinterest_art_bot.museums.base import SearchQuery
@@ -182,7 +184,7 @@ class TestMetDiscovery:
         calls: list[dict] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/search"):
+            if request.url.path.endswith("/v1.1/search"):
                 calls.append(dict(request.url.params))
                 return httpx.Response(200, json={"objectIDs": [], "total": 0})
             return httpx.Response(200, json=OBJECT_PAYLOAD)
@@ -191,6 +193,289 @@ class TestMetDiscovery:
             await MetMuseumProvider(http).search(SearchQuery())
 
         assert calls[0]["q"] == "*"
+
+    async def test_discover_pages_across_departments(self):
+        from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
+
+        search_calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "departments": [
+                            {"departmentId": 11, "displayName": "European Paintings"},
+                            {"departmentId": 21, "displayName": "Modern Art"},
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/v1.1/search"):
+                params = dict(request.url.params)
+                search_calls.append(params)
+                dept = params["departmentId"]
+                offset = int(params["offset"])
+                limit = int(params["limit"])
+                if dept == "11":
+                    all_ids = [101, 102, 103, 104]
+                    return httpx.Response(
+                        200, json={"objectIDs": all_ids[offset : offset + limit], "total": 4}
+                    )
+                all_ids = [201, 202, 203, 204, 205]
+                return httpx.Response(
+                    200, json={"objectIDs": all_ids[offset : offset + limit], "total": 5}
+                )
+            obj_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={**OBJECT_PAYLOAD, "objectID": int(obj_id), "isPublicDomain": True},
+            )
+
+        async with transport(handler) as http:
+            page = await MetMuseumProvider(http).discover(page_size=2, offset=3)
+
+        assert [a.identity.source_object_id for a in page.artworks] == ["104", "201"]
+        assert page.total_count == 9
+        assert page.has_more is True
+        assert page.next_offset == 5
+        assert search_calls == [
+            {"departmentId": "11", "hasImages": "true", "q": "*", "limit": "1", "offset": "0"},
+            {"departmentId": "11", "hasImages": "true", "q": "*", "limit": "6", "offset": "3"},
+            {"departmentId": "21", "hasImages": "true", "q": "*", "limit": "5", "offset": "0"},
+        ]
+
+    async def test_discover_large_offset_translates_to_department_local_offset(self):
+        from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
+
+        search_calls: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "departments": [
+                            {"departmentId": 11, "displayName": "European Paintings"},
+                            {"departmentId": 21, "displayName": "Modern Art"},
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/v1.1/search"):
+                params = dict(request.url.params)
+                search_calls.append(params)
+                dept = params["departmentId"]
+                offset = int(params["offset"])
+                limit = int(params["limit"])
+                if dept == "11":
+                    return httpx.Response(
+                        200,
+                        json={"objectIDs": [11_000 + offset][:limit], "total": 2700},
+                    )
+                ids = [21_000_000 + offset + i for i in range(limit)]
+                return httpx.Response(200, json={"objectIDs": ids, "total": 30000})
+            obj_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={**OBJECT_PAYLOAD, "objectID": int(obj_id), "isPublicDomain": True},
+            )
+
+        async with transport(handler) as http:
+            page = await MetMuseumProvider(http).discover(page_size=2, offset=25000)
+
+        assert [a.identity.source_object_id for a in page.artworks] == ["21022300", "21022301"]
+        assert page.total_count == 32700
+        assert page.has_more is True
+        assert page.next_offset == 25002
+        assert search_calls == [
+            {"departmentId": "11", "hasImages": "true", "q": "*", "limit": "1", "offset": "0"},
+            {"departmentId": "21", "hasImages": "true", "q": "*", "limit": "1", "offset": "0"},
+            {"departmentId": "21", "hasImages": "true", "q": "*", "limit": "6", "offset": "22300"},
+        ]
+
+    async def test_discover_consecutive_calls_advance_next_offset_monotonically(self):
+        from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "departments": [
+                            {"departmentId": 11, "displayName": "European Paintings"},
+                            {"departmentId": 21, "displayName": "Modern Art"},
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/v1.1/search"):
+                dept = request.url.params["departmentId"]
+                offset = int(request.url.params["offset"])
+                limit = int(request.url.params["limit"])
+                all_ids = [101, 102, 103] if dept == "11" else [201, 202]
+                return httpx.Response(
+                    200,
+                    json={"objectIDs": all_ids[offset : offset + limit], "total": len(all_ids)},
+                )
+            obj_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={**OBJECT_PAYLOAD, "objectID": int(obj_id), "isPublicDomain": True},
+            )
+
+        async with transport(handler) as http:
+            provider = MetMuseumProvider(http)
+            page1 = await provider.discover(page_size=2)
+            page2 = await provider.discover(page_size=2, offset=page1.next_offset)
+            page3 = await provider.discover(page_size=2, offset=page2.next_offset)
+
+        assert [a.identity.source_object_id for a in page1.artworks] == ["101", "102"]
+        assert page1.next_offset == 2
+        assert page1.has_more is True
+
+        assert [a.identity.source_object_id for a in page2.artworks] == ["103", "201"]
+        assert page2.next_offset == 4
+        assert page2.has_more is True
+
+        assert [a.identity.source_object_id for a in page3.artworks] == ["202"]
+        assert page3.next_offset is None
+        assert page3.has_more is False
+
+    async def test_discover_offset_beyond_combined_total_ends_with_has_more_false(self):
+        from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "departments": [
+                            {"departmentId": 11, "displayName": "European Paintings"},
+                            {"departmentId": 21, "displayName": "Modern Art"},
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/v1.1/search"):
+                dept = request.url.params["departmentId"]
+                total = 2700 if dept == "11" else 30000
+                return httpx.Response(200, json={"objectIDs": [1], "total": total})
+            raise AssertionError(f"Unexpected request: {request.url}")
+
+        async with transport(handler) as http:
+            page = await MetMuseumProvider(http).discover(page_size=2, offset=35000)
+
+        assert page.artworks == []
+        assert page.total_count == 32700
+        assert page.has_more is False
+        assert page.next_offset is None
+
+    async def test_discover_cap_before_window_raises_instead_of_stalling(self, monkeypatch):
+        from pinterest_art_bot.museums.met import adapter as met_adapter
+
+        monkeypatch.setattr(met_adapter, "MET_MAX_SEARCH_REQUESTS", 1)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "departments": [
+                            {"departmentId": 11, "displayName": "European Paintings"},
+                            {"departmentId": 21, "displayName": "Modern Art"},
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"objectIDs": [1], "total": 2700})
+
+        async with transport(handler) as http:
+            with pytest.raises(MuseumApiError, match="request cap"):
+                await met_adapter.MetMuseumProvider(http).discover(page_size=2, offset=5000)
+
+    async def test_discover_cap_reached_keeps_has_more_true(self, monkeypatch):
+        from pinterest_art_bot.museums.met import adapter as met_adapter
+
+        monkeypatch.setattr(met_adapter, "MET_MAX_SEARCH_REQUESTS", 2)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "departments": [{"departmentId": 11, "displayName": "European Paintings"}]
+                    },
+                )
+            if request.url.path.endswith("/v1.1/search"):
+                offset = int(request.url.params["offset"])
+                return httpx.Response(
+                    200,
+                    json={"objectIDs": [offset + 1, offset + 2], "total": 50},
+                )
+            obj_id = request.url.path.rsplit("/", 1)[-1]
+            # Unpublishable (no image) so discover scans all 4 collected IDs.
+            return httpx.Response(
+                200,
+                json={**OBJECT_PAYLOAD, "objectID": int(obj_id), "primaryImage": ""},
+            )
+
+        async with transport(handler) as http:
+            page = await met_adapter.MetMuseumProvider(http).discover(page_size=5, offset=0)
+
+        assert page.artworks == []
+        assert page.total_count == 50
+        assert page.has_more is True
+        assert page.next_offset == 4
+
+    async def test_search_uses_v1_1_pagination_without_double_slicing(self):
+        from pinterest_art_bot.museums.base import SearchQuery
+        from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
+
+        seen_urls: list[str] = []
+        seen_params: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "/search" in request.url.path:
+                seen_urls.append(request.url.path)
+                seen_params.append(dict(request.url.params))
+                return httpx.Response(200, json={"objectIDs": [436535, 436536], "total": 12})
+            obj_id = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json={**OBJECT_PAYLOAD, "objectID": int(obj_id)})
+
+        async with transport(handler) as http:
+            page = await MetMuseumProvider(http).search(
+                SearchQuery(query="cypress", page_size=2, offset=10)
+            )
+
+        assert seen_urls == ["/public/collection/v1.1/search"]
+        assert seen_params == [
+            {
+                "q": "cypress",
+                "limit": "2",
+                "offset": "10",
+                "isPublicDomain": "true",
+                "hasImages": "true",
+            }
+        ]
+        assert [a.identity.source_object_id for a in page.artworks] == ["436535", "436536"]
+        assert page.total_count == 12
+        assert page.has_more is False
+        assert page.next_offset is None
+
+    async def test_search_410_surfaces_as_museum_error(self):
+        from pinterest_art_bot.museums.base import SearchQuery
+        from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/v1/departments"):
+                return httpx.Response(200, json={"departments": []})
+            return httpx.Response(410, json={"message": "Gone"})
+
+        async with transport(handler) as http:
+            provider = MetMuseumProvider(http)
+            with pytest.raises(MuseumApiError) as search_exc:
+                await provider.search(SearchQuery(query="cypress"))
+            with pytest.raises(MuseumApiError) as discover_exc:
+                await provider.discover(page_size=2)
+
+        assert search_exc.value.status_code == 410
+        assert discover_exc.value.status_code == 410
 
 
 class TestMuseumHttpClientBehaviour:
@@ -297,7 +582,7 @@ class TestMalformedPayloads:
         from pinterest_art_bot.museums.met.adapter import MetMuseumProvider
 
         def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/search"):
+            if request.url.path.endswith("/v1.1/search"):
                 return httpx.Response(200, json={"objectIDs": [1, 2, 3], "total": 3})
             obj_id = request.url.path.rsplit("/", 1)[-1]
             if obj_id == "2":

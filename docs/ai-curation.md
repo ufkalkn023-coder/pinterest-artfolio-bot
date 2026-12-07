@@ -72,6 +72,12 @@ Automatic classification threshold cannot be configured below 0.8. The existing
 system. Board IDs remain unresolved; invalid enum values and duplicate keys or
 movement mappings now fail configuration instead of being silently discarded.
 
+`preflight` reports the AI layer explicitly: curation disabled, a missing key or
+model, a non-HTTPS endpoint, and a zero daily/monthly/request budget are blockers,
+because each of them turns every candidate into `AI_SKIPPED`. Missing token cost
+rates are a warning: reservations still work, but observed usage cost stays
+unknown. The budget ledger path must stay separate from the publication database.
+
 Cost reservations are durable and atomic before requests. Provider failures or
 cancellation consume reservations conservatively; unknown usage is not free.
 Recorded token counts are nullable at the provider boundary; missing usage is

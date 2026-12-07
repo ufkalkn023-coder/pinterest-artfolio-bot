@@ -251,6 +251,15 @@ class PublicationService:
                 reason="Daily write-attempt budget or actual write spacing exhausted",
             )
 
+        museum_url = (artwork.museum_object_url or "").strip()
+        observable_on_pin = bool(museum_url) and (
+            museum_url in (pin_meta.description or "")
+            or (pin_meta.link or "").strip() == museum_url
+        )
+        # Store "" (not None) when the museum URL is not observable on the Pin:
+        # None is reserved for legacy records whose `link` was the museum URL.
+        observable_source_url = museum_url if observable_on_pin else ""
+
         record = existing_record or PublicationRecord(artwork_canonical_id=canonical_id)
         self._apply_record_context(
             record,
@@ -262,7 +271,8 @@ class PublicationService:
             image_url=image_url,
             image_sha256=image_sha256,
             perceptual_hash=perceptual_hash,
-            link=artwork.museum_object_url,
+            link=pin_meta.link,
+            source_url=observable_source_url,
         )
         await self._state_repo.save_record(record)
 
@@ -371,6 +381,7 @@ class PublicationService:
         image_sha256: str,
         perceptual_hash: str | None,
         link: str | None,
+        source_url: str | None = None,
     ) -> None:
         """Attach this attempt's context and walk the record up to PUBLISHING.
 
@@ -389,6 +400,7 @@ class PublicationService:
         record.image_perceptual_hash = perceptual_hash
         record.image_url_used = image_url
         record.link = link
+        record.source_url = source_url
         record.error_message = None
 
         sequence = (

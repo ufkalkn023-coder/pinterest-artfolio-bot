@@ -103,6 +103,7 @@ class EvidenceType(StrEnum):
     MUSEUM_MOVEMENT_FIELD = "museum_movement_field"
     MUSEUM_STYLE_FIELD = "museum_style_field"
     MUSEUM_PERIOD_FIELD = "museum_period_field"
+    MUSEUM_DEPARTMENT_FIELD = "museum_department_field"
     MUSEUM_CLASSIFICATION_FIELD = "museum_classification_field"
     MUSEUM_TAGS = "museum_tags"
     CANONICAL_ARTIST_MAPPING = "canonical_artist_mapping"

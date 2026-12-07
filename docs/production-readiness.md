@@ -22,7 +22,19 @@ Publication history, reservations, fingerprints, work identities, discovery
 cursors and ambiguous writes are authoritative safety data. The implementation
 uses WAL and FULL synchronization; cancellation waits for database workers to
 finish before releasing connection serialization. Disk/volume loss still loses
-these protections. Use SQLite-aware backups and verify restoration.
+these protections. Use SQLite-aware backups and verify restoration. The CLI
+wraps the online backup API:
+
+```bash
+pinterest-art-bot state backup --destination backups/state-YYYY-MM-DD.db
+pinterest-art-bot state restore \
+  --source backups/state-YYYY-MM-DD.db \
+  --destination data/state-restored.db \
+  --environment production
+```
+
+Restores never overwrite an existing file and verify the source's environment
+label first. Pass `--environment ai-budget` to restore `AI_BUDGET_DB_PATH`.
 
 Do not run independent publishing runners concurrently: scheduler, manual
 `ingest --publish` and retry commands must share one operational owner. Per-artwork
@@ -57,6 +69,32 @@ failures, server errors, redirects, unexpected success codes and malformed
 success bodies are ambiguous. Pin records remain parked for reconciliation; an
 ambiguous board creation requires an operator to reconcile by a complete listing.
 An HTTP 429 is surfaced without automatic POST retry.
+
+Optional destination override and call-to-action settings:
+- `PINTEREST_PIN_DESTINATION_URL`: optional absolute `https` URL with a host. When
+  unset or empty, each Pin links to the artwork's museum object URL. When set, every
+  Pin links to that URL and the description appends a short source collection line
+  (with the museum object URL if it fits) alongside the licence disclosure. Keep
+  `PINTEREST_MAX_PINS_PER_DAY` low at first when using a shared destination URL, as
+  identical outbound links on every Pin can be treated as spam by Pinterest.
+- `PINTEREST_PIN_CALL_TO_ACTION`: optional free-text block appended to every Pin
+  description. Under the description length limit, the CTA is shortened or dropped
+  before the licence disclosure or source attribution is ever truncated.
+
+Non-AI publishing opt-in (`PUBLISH_WITHOUT_AI_REVIEW`, default `false`):
+- When `AI_CURATION_ENABLED=false` and `PUBLISH_WITHOUT_AI_REVIEW=true`, autonomous
+  publishing is permitted without paid AI visual analysis. When `AI_CURATION_ENABLED=true`,
+  the AI-enabled path is unchanged.
+- In this mode, `curation/safety.py` applies a stricter word-boundary text screen across
+  artwork title, tags, classification, and description (explicit terms plus classical-art
+  nudity subjects such as Venus, Aphrodite, Bathsheba, Susanna, Danae, Leda, Odalisque,
+  bather/bathing, Three Graces, nymph, satyr, bacchanal, toilette, Diana and Actaeon,
+  Andromeda, Galatea, Adam and Eve, Saint Sebastian, academy/figure study, "the toilet of",
+  "nu", and "baigneuse"), recording the matched term in the rejection reason.
+- Both live publishing and dry runs apply the same screen so operators can preview rejections.
+- `preflight` reports a `WARNING` (not `BLOCKER`) noting that nudity without tell-tale
+  words can still slip through; keep `PINTEREST_MAX_PINS_PER_DAY` low. `status` reports
+  `publish_without_ai_review` and `visual_safety_mode=text_only_without_ai`.
 
 Board listings and reconciliation have explicit page/record caps. A remaining
 bookmark or malformed listing cannot prove absence. Only explicit pagination
@@ -94,6 +132,26 @@ ambiguous records, complete rights evidence and final text/image inspection.
 Then obtain separate authorization for one controlled Pin with run/day caps of
 one and immediate reconciliation. Never enable production scheduling for a
 first canary. The repository's board IDs remain unresolved in this audit.
+
+## Production OAuth token setup and refresh
+
+The Pinterest Developer Portal's quick "generate token" button only grants read
+scopes. Production publishing requires `pins:write` and `boards:write` obtained via the OAuth 2.0
+authorization-code flow:
+
+1. Configure `PINTEREST_APP_ID`, `PINTEREST_APP_SECRET`, and optionally
+   `PINTEREST_OAUTH_REDIRECT_URI` (default `http://localhost:3000/callback`) in
+   `.env`, and register that exact redirect URI in the Pinterest app settings.
+2. Run `pinterest-art-bot oauth-login`. The CLI prints the authorize URL
+   (requesting `boards:read,boards:write,pins:read,pins:write,user_accounts:read`), opens it
+   in the browser, listens on `127.0.0.1` for one callback (5-minute timeout),
+   verifies `state`, `pins:write`, and `boards:write`, exchanges the code, and atomically writes
+   `PINTEREST_ACCESS_TOKEN`, `PINTEREST_REFRESH_TOKEN`, and
+   `PINTEREST_ACCESS_TOKEN_EXPIRES_AT` to `.env` with mode `0600`.
+3. Access tokens expire (~30 days). `preflight` and `status` warn when under 7
+   days remain and `preflight` blocks when expired. Run
+   `pinterest-art-bot oauth-refresh` to exchange `PINTEREST_REFRESH_TOKEN` for a
+   new access token (and rotated refresh token if returned).
 
 ## Museum check on October 2, 2026
 

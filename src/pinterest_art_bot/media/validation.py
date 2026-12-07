@@ -10,11 +10,13 @@ upstream can never force an unbounded allocation.
 
 from __future__ import annotations
 
+import asyncio
 import io
 from dataclasses import dataclass, field
 from typing import Protocol
 
 import httpx
+import structlog
 from PIL import Image
 
 from pinterest_art_bot.media.hashing import compute_perceptual_hash, compute_sha256
@@ -30,6 +32,16 @@ ALLOWED_CONTENT_TYPES = frozenset(
 
 STREAM_CHUNK_BYTES = 64 * 1024
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=25.0, write=10.0, pool=10.0)
+
+# Image GETs are idempotent. A transient CDN error should not discard an artwork
+# that already passed every other gate. Never retry 403/404/410: those are stable
+# answers, and retrying a block only adds traffic.
+IMAGE_MAX_RETRIES = 2
+IMAGE_INITIAL_BACKOFF_SECONDS = 0.25
+IMAGE_MAX_BACKOFF_SECONDS = 2.0
+IMAGE_RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+logger = structlog.get_logger()
 
 
 class MediaSettingsSource(Protocol):
@@ -101,8 +113,20 @@ class DownloadedMediaResult:
 class MediaValidator:
     """Validates image metadata and downloaded media against quality requirements."""
 
-    def __init__(self, requirements: MediaRequirements | None = None) -> None:
+    def __init__(
+        self,
+        requirements: MediaRequirements | None = None,
+        *,
+        max_retries: int = IMAGE_MAX_RETRIES,
+        initial_backoff_seconds: float = IMAGE_INITIAL_BACKOFF_SECONDS,
+        max_backoff_seconds: float = IMAGE_MAX_BACKOFF_SECONDS,
+    ) -> None:
+        if max_retries < 0 or initial_backoff_seconds < 0 or max_backoff_seconds < 0:
+            raise ValueError("Image retry settings must be non-negative")
         self._req = requirements or MediaRequirements()
+        self._max_retries = max_retries
+        self._initial_backoff = initial_backoff_seconds
+        self._max_backoff = max_backoff_seconds
 
     @property
     def requirements(self) -> MediaRequirements:
@@ -169,40 +193,78 @@ class MediaValidator:
         )
 
         try:
-            try:
-                async with http.stream("GET", url) as response:
-                    if response.status_code != 200:
-                        result.add_issue(
-                            f"HTTP response failed with status {response.status_code} "
-                            "for image URL."
+            attempt = 0
+            while True:
+                try:
+                    async with http.stream("GET", url) as response:
+                        if response.status_code != 200:
+                            if (
+                                response.status_code in IMAGE_RETRY_STATUS_CODES
+                                and attempt < self._max_retries
+                            ):
+                                delay = self._retry_delay(
+                                    attempt, self._parse_retry_after(response)
+                                )
+                                logger.warning(
+                                    "image_download_retry",
+                                    url=url,
+                                    status_code=response.status_code,
+                                    attempt=attempt + 1,
+                                    backoff=delay,
+                                )
+                                attempt += 1
+                                await asyncio.sleep(delay)
+                                continue
+                            result.add_issue(
+                                f"HTTP response failed with status {response.status_code} "
+                                "for image URL."
+                            )
+                            return result
+
+                        content_type = (
+                            response.headers.get("Content-Type", "").split(";")[0].strip().lower()
                         )
-                        return result
+                        result.content_type = content_type
 
-                    content_type = (
-                        response.headers.get("Content-Type", "").split(";")[0].strip().lower()
-                    )
-                    result.content_type = content_type
+                        if content_type and not (
+                            content_type.startswith("image/")
+                            or content_type in self._req.allowed_content_types
+                        ):
+                            result.add_issue(f"Unexpected Content-Type for image: {content_type}")
+                            return result
 
-                    if content_type and not (
-                        content_type.startswith("image/")
-                        or content_type in self._req.allowed_content_types
-                    ):
-                        result.add_issue(f"Unexpected Content-Type for image: {content_type}")
-                        return result
+                        declared_length = self._declared_length(response)
+                        if (
+                            declared_length is not None
+                            and declared_length > self._req.max_file_size_bytes
+                        ):
+                            max_mb = self._req.max_file_size_bytes / (1024 * 1024)
+                            result.add_issue(
+                                f"Image size {declared_length / (1024 * 1024):.1f}MB "
+                                f"exceeds limit of {max_mb:.1f}MB."
+                            )
+                            return result
 
-                    declared_length = response.headers.get("Content-Length")
-                    if declared_length and int(declared_length) > self._req.max_file_size_bytes:
-                        max_mb = self._req.max_file_size_bytes / (1024 * 1024)
-                        result.add_issue(
-                            f"Image size {int(declared_length) / (1024 * 1024):.1f}MB "
-                            f"exceeds limit of {max_mb:.1f}MB."
+                        content = await self._read_bounded(response)
+                        break
+                except httpx.TransportError as e:
+                    if attempt < self._max_retries:
+                        delay = self._retry_delay(attempt)
+                        logger.warning(
+                            "image_download_transport_retry",
+                            url=url,
+                            error=str(e),
+                            attempt=attempt + 1,
+                            backoff=delay,
                         )
-                        return result
-
-                    content = await self._read_bounded(response)
-            except httpx.HTTPError as e:
-                result.add_issue(f"HTTP request failed for image URL: {e}")
-                return result
+                        attempt += 1
+                        await asyncio.sleep(delay)
+                        continue
+                    result.add_issue(f"HTTP request failed for image URL: {e}")
+                    return result
+                except httpx.HTTPError as e:
+                    result.add_issue(f"HTTP request failed for image URL: {e}")
+                    return result
 
             if content is None:
                 max_mb = self._req.max_file_size_bytes / (1024 * 1024)
@@ -238,6 +300,33 @@ class MediaValidator:
         finally:
             if owns_client:
                 await http.aclose()
+
+    def _retry_delay(self, attempt: int, retry_after: float | None = None) -> float:
+        """Exponential backoff, capped, with an explicit Retry-After when supplied."""
+        if retry_after is not None:
+            return float(max(0.0, min(retry_after, self._max_backoff)))
+        return float(min(self._initial_backoff * (2**attempt), self._max_backoff))
+
+    @staticmethod
+    def _parse_retry_after(response: httpx.Response) -> float | None:
+        value = response.headers.get("Retry-After")
+        if not value:
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _declared_length(response: httpx.Response) -> int | None:
+        """Parse Content-Length defensively; a malformed header is not a crash."""
+        value = response.headers.get("Content-Length")
+        if not value:
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
 
     async def _read_bounded(self, response: httpx.Response) -> bytes | None:
         """Accumulate the body in chunks, aborting as soon as the cap is exceeded.

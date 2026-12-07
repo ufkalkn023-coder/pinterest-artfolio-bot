@@ -9,13 +9,14 @@ boards:
   ancient:
     board_name: "Ancient Art"
     board_id: null
+    enabled: false
     description: "Art from ancient civilizations"
     movements:
       - ancient
 
   medieval:
     board_name: "Medieval Art"
-    board_id: null
+    board_id: "1127096312935575201"
     description: "Medieval, Gothic, and Byzantine art"
     movements:
       - medieval
@@ -24,7 +25,7 @@ boards:
 
   renaissance:
     board_name: "Renaissance Art"
-    board_id: null
+    board_id: "1127096312935575203"
     description: "Early, High, and Northern Renaissance art"
     movements:
       - early_renaissance
@@ -35,38 +36,38 @@ boards:
 
   baroque:
     board_name: "Baroque Art"
-    board_id: null
+    board_id: "1127096312935575208"
     description: "Baroque art and architecture"
     movements:
       - baroque
 
   rococo:
     board_name: "Rococo Art"
-    board_id: null
+    board_id: "1127096312935575210"
     movements:
       - rococo
 
   neoclassicism:
     board_name: "Neoclassicism"
-    board_id: null
+    board_id: "1127096312935575212"
     movements:
       - neoclassicism
 
   romanticism:
     board_name: "Romanticism"
-    board_id: null
+    board_id: "1127096312935575213"
     movements:
       - romanticism
 
   realism:
     board_name: "Realism"
-    board_id: null
+    board_id: "1127096312935575214"
     movements:
       - realism
 
   impressionism:
     board_name: "Impressionism"
-    board_id: null
+    board_id: "1127096312935575216"
     description: "Impressionist and Neo-Impressionist art"
     movements:
       - impressionism
@@ -74,26 +75,28 @@ boards:
 
   post_impressionism:
     board_name: "Post-Impressionism"
-    board_id: null
+    board_id: "1127096312935575217"
     movements:
       - post_impressionism
 
   art_nouveau:
     board_name: "Art Nouveau"
     board_id: null
+    enabled: false
     movements:
       - art_nouveau
       - arts_and_crafts
 
   symbolism:
     board_name: "Symbolism"
-    board_id: null
+    board_id: "1127096312935575218"
     movements:
       - symbolism
 
   expressionism:
     board_name: "Expressionism"
     board_id: null
+    enabled: false
     movements:
       - expressionism
       - fauvism
@@ -101,6 +104,7 @@ boards:
   cubism:
     board_name: "Cubism"
     board_id: null
+    enabled: false
     description: "Cubism, Futurism, and Constructivism"
     movements:
       - cubism
@@ -110,6 +114,7 @@ boards:
   dada_surrealism:
     board_name: "Surrealism"
     board_id: null
+    enabled: false
     movements:
       - dada
       - surrealism
@@ -117,12 +122,14 @@ boards:
   abstract_expressionism:
     board_name: "Abstract Expressionism"
     board_id: null
+    enabled: false
     movements:
       - abstract_expressionism
 
   pop_art:
     board_name: "Pop Art"
     board_id: null
+    enabled: false
     movements:
       - pop_art
       - op_art
@@ -130,12 +137,14 @@ boards:
   minimalism:
     board_name: "Minimalism"
     board_id: null
+    enabled: false
     movements:
       - minimalism
 
   modern:
     board_name: "Modern Art"
     board_id: null
+    enabled: false
     movements:
       - modernism
       - art_deco
@@ -143,5 +152,6 @@ boards:
   contemporary:
     board_name: "Contemporary Art"
     board_id: null
+    enabled: false
     movements:
       - contemporary

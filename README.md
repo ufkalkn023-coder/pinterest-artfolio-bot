@@ -49,9 +49,9 @@ pinterest-art-bot reconcile                 # confirm the outcome from Pinterest
 ```
 
 `preflight` checks: production switches, credentials, the rights policy in force,
-the pin budget, board configuration and ID resolution, open ambiguous/failed
-records, live museum reachability, observed dry-run yield, and the Pinterest
-connection. It names the actual bottleneck rather than just a yield number —
+the pin budget, AI provider configuration and budget, board configuration and ID
+resolution, open ambiguous/failed records, live museum reachability, observed
+dry-run yield, and the Pinterest connection. It names the actual bottleneck rather than just a yield number —
 a zero yield caused by classification confidence looks completely different from
 one caused by unusable images.
 
@@ -163,9 +163,17 @@ Hard gates:
 | `reconcile` | Resolve `AMBIGUOUS` writes (`--limit` for a larger batch) |
 | `retry` | Re-attempt artworks whose previous write definitively failed |
 | `state counts\|list\|ambiguous\|dry-runs\|runs` | Inspect state, plans, and run history |
+| `state backup` | Create a SQLite-aware snapshot; `--destination` is required |
+| `state restore` | Restore a snapshot to a new path; `--environment` must match |
 | `schedule` | Interval loop; requires the schedule switch and a single-instance lock |
 
 `ingest` discovery modes: `--mode highlights` (default), `--mode search --query "..."`, `--mode object-id --object-ids 1 2`.
+
+Add `--fallback` to move to the next configured museum when the selected source
+fails discovery (for example HTTP 410) or returns no candidates. Fallback only
+covers discovery, which runs before rights, media, reservations, and writes; a
+source that returned candidates is authoritative for that run. It is not valid
+with `--mode object-id`. The summary reports every source tried.
 
 Logs are structured JSON on **stderr**; stdout carries command output only, so `--json` stays machine-parseable.
 
@@ -184,6 +192,12 @@ Adding a museum:
 3. Translate API responses to the canonical `Artwork` model
 4. Register it in `museums/factory.py`
 5. Add tests
+
+Both API calls and image downloads are resilient to transient failures: museum
+APIs retry idempotent GETs with backoff and honour `Retry-After`, and image
+downloads retry `429`/`5xx`/transport errors up to a small bounded budget. Stable
+answers (`403`, `404`, `410`) are never retried. A CDN hiccup therefore does not
+silently discard an artwork that already passed every other gate.
 
 ## Art Movement Taxonomy
 
@@ -287,6 +301,24 @@ Do not overlap the scheduler with manual publishing/retry commands. Stateless
 runners require a retained local volume; see [deployment requirements](docs/production-readiness.md).
 The scheduler lock file persists after release: never delete it while a scheduler
 can be running, and stop the old PID-lock scheduler before upgrading to this version.
+
+### Backup and restore
+
+`state backup` uses SQLite's online backup API, so it is safe while the live
+database is open, and it refuses to overwrite an existing destination:
+
+```bash
+pinterest-art-bot state backup --destination backups/state-2026-12-05.db
+pinterest-art-bot state restore \
+  --source backups/state-2026-12-05.db \
+  --destination data/state-restored.db \
+  --environment production
+```
+
+A restore always writes a new file and verifies the database's environment label
+(`production`, `sandbox`, or `ai-budget`) before copying. Use
+`--environment ai-budget` for a snapshot of `AI_BUDGET_DB_PATH`; never point it at
+a publication database.
 
 ## Development
 

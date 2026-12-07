@@ -32,7 +32,7 @@ from pinterest_art_bot.domain.work_identity import WorkIdentity
 
 logger = structlog.get_logger()
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 T = TypeVar("T")
 
@@ -135,6 +135,33 @@ CREATE INDEX IF NOT EXISTS idx_publications_published_at ON publications (publis
 """
 
 
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Historical v2 only recorded a version bump; the base schema is idempotent."""
+    return None
+
+
+def _migrate_v2_to_v3(conn: sqlite3.Connection) -> None:
+    """Add text cursors so resumable, non-numeric work can persist its position."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS text_cursors (
+            name TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+# Each entry migrates FROM the keyed version TO key + 1. A missing entry is a
+# hard error: silently opening a database at an unknown version is how data is
+# lost. Add migrations here, never by editing the base schema in place.
+_MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
+    1: _migrate_v1_to_v2,
+    2: _migrate_v2_to_v3,
+}
+
+
 class SqliteStateRepository:
     """Durable SQLite implementation of StateRepository."""
 
@@ -160,12 +187,34 @@ class SqliteStateRepository:
         # duplicate Pin when both the marker and publication history disappear.
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _init_schema(self) -> None:
-        """Create tables idempotently. Never destroys existing data."""
+        """Create or migrate tables. Never destroys existing data.
+
+        ``user_version`` is authoritative. A database newer than this build is
+        refused rather than opened: an older binary cannot know which invariants
+        a newer schema relies on.
+        """
         with self._conn:
+            current = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if current > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"State database schema version {current} is newer than this build "
+                    f"supports ({SCHEMA_VERSION}). Upgrade pinterest-art-bot before opening it."
+                )
+
+            # The base schema is idempotent, so databases created before
+            # versioning (user_version=0) still get every table they need.
             self._conn.executescript(_SCHEMA)
+
+            # user_version=0 means a pre-versioning database, equivalent to v1.
+            for version in range(max(current, 1), SCHEMA_VERSION):
+                migration = _MIGRATIONS.get(version)
+                if migration is None:
+                    raise RuntimeError(f"Missing state migration from schema version {version}")
+                migration(self._conn)
+
+            self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     # ── Public async API ─────────────────────────────────────────────
     async def get_record(self, artwork_id: str) -> PublicationRecord | None:
@@ -287,6 +336,12 @@ class SqliteStateRepository:
 
     async def set_cursor(self, name: str, value: int) -> None:
         await self._run(self._set_cursor_sync, name, value)
+
+    async def get_text_cursor(self, name: str) -> str | None:
+        return await self._run(self._get_text_cursor_sync, name)
+
+    async def set_text_cursor(self, name: str, value: str | None) -> None:
+        await self._run(self._set_text_cursor_sync, name, value)
 
     def close(self) -> None:
         """Close database connection."""
@@ -491,6 +546,29 @@ class SqliteStateRepository:
             (start.isoformat(), end.isoformat(), limit),
         )
         return [dict(json.loads(row[0])) for row in rows]
+
+    async def count_metric_snapshots(self) -> int:
+        return await self._run(self._count_metrics_sync)
+
+    def _count_metrics_sync(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) FROM metric_snapshots").fetchone()
+        return int(row[0]) if row else 0
+
+    async def purge_metric_snapshots(self, retention_seconds: int) -> int:
+        return await self._run(self._purge_metrics_sync, retention_seconds)
+
+    def _purge_metrics_sync(self, retention_seconds: int) -> int:
+        if retention_seconds <= 0:
+            return 0
+        cutoff = (datetime.now(UTC) - timedelta(seconds=retention_seconds)).isoformat()
+        with self._conn:
+            cursor = self._conn.execute(
+                "DELETE FROM metric_snapshots WHERE json_extract(data_json,'$.observed_at') < ?",
+                (cutoff,),
+            )
+        # NULL (malformed) observations never compare less than the cutoff and
+        # are therefore kept: purging evidence is worse than keeping a stray row.
+        return max(0, cursor.rowcount)
 
     async def reserve_pin_attempt(
         self, now: datetime, daily_limit: int, min_spacing_seconds: int
@@ -1072,6 +1150,27 @@ class SqliteStateRepository:
             self._conn.execute(
                 """
                 INSERT INTO cursors (name, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (name, value, datetime.now(UTC).isoformat()),
+            )
+
+    def _get_text_cursor_sync(self, name: str) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM text_cursors WHERE name = ?", (name,)
+        ).fetchone()
+        return str(row["value"]) if row else None
+
+    def _set_text_cursor_sync(self, name: str, value: str | None) -> None:
+        with self._conn:
+            if value is None:
+                self._conn.execute("DELETE FROM text_cursors WHERE name = ?", (name,))
+                return
+            self._conn.execute(
+                """
+                INSERT INTO text_cursors (name, value, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET
                     value = excluded.value,
                     updated_at = excluded.updated_at

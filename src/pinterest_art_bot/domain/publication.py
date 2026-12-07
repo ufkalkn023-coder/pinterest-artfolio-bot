@@ -160,7 +160,11 @@ class PublicationRecord(BaseModel):
     image_url_used: str | None = None
     link: str | None = Field(
         default=None,
-        description="Source link submitted with the Pin, e.g. the museum object URL.",
+        description="Destination link submitted with the Pin.",
+    )
+    source_url: str | None = Field(
+        default=None,
+        description="Artwork's museum object URL, used as a per-artwork reconciliation marker.",
     )
 
     # ── Timestamps ──────────────────────────────────────────────────

@@ -4,7 +4,9 @@ Covers argument wiring, exit codes, and — most importantly — that the CLI ca
 publish while the safety switches are off.
 """
 
+import asyncio
 import json
+from datetime import UTC, datetime
 
 import pytest
 
@@ -91,15 +93,55 @@ class TestStatus:
         assert main(["status", "--json"]) == EXIT_OK
         payload = json.loads(capsys.readouterr().out)
         assert payload["safety_switches"]["publish_to_pinterest"] is False
+        assert payload["safety_switches"]["publish_without_ai_review"] is False
         assert payload["capabilities"]["can_publish"] is False
+        assert payload["capabilities"]["visual_safety_mode"] == "disabled"
         assert "cleveland" in payload["museums"]
         assert payload["boards"]["total"] > 10
+
+    def test_status_reports_non_ai_publish_mode(self, capsys, isolated_env):
+        isolated_env.publish_without_ai_review = True
+        assert main(["status", "--json"]) == EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["safety_switches"]["publish_without_ai_review"] is True
+        assert payload["capabilities"]["visual_safety_mode"] == "text_only_without_ai"
 
     def test_human_readable_output(self, capsys):
         assert main(["status"]) == EXIT_OK
         out = capsys.readouterr().out
         assert "SAFETY" in out.upper()
         assert "publish_to_pinterest" in out
+
+    def test_growth_summary_reports_optimizer_readiness(self, capsys, isolated_env):
+        assert main(["status", "--json"]) == EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["growth"]["optimizer_enabled"] is False
+        assert payload["growth"]["snapshot_count"] == 0
+        assert payload["growth"]["history_complete"] is True
+
+        isolated_env.growth_optimizer_enabled = True
+        isolated_env.growth_snapshot_budget = 1
+        from pinterest_art_bot.state.factory import create_state_repository
+
+        repo = create_state_repository(isolated_env)
+        for index in range(2):
+            asyncio.run(
+                repo.save_metric_snapshot(
+                    f"k{index}",
+                    {
+                        "pin_id": f"p{index}",
+                        "artwork_id": f"met:{index}",
+                        "observed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
+            )
+        repo.close()
+
+        assert main(["status", "--json"]) == EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["growth"]["snapshot_count"] == 2
+        assert payload["growth"]["history_complete"] is False
+        assert any("GROWTH_SNAPSHOT_BUDGET" in warning for warning in payload["warnings"])
 
 
 class TestIngest:
@@ -119,6 +161,102 @@ class TestIngest:
         assert main(["ingest", "--museum", "nonexistent"]) == EXIT_USAGE
         assert "Unknown museum provider" in capsys.readouterr().err
 
+    def test_fallback_is_rejected_with_object_id_mode(self, capsys):
+        assert main(["ingest", "--mode", "object-id", "--object-ids", "1", "--fallback"]) == (
+            EXIT_USAGE
+        )
+        assert "--fallback is not valid" in capsys.readouterr().err
+
+
+class TestIngestFallback:
+    """A broken source must not end the run when another source can serve it."""
+
+    def _patch_app(self, monkeypatch, run):
+        import pinterest_art_bot.cli as cli_module
+        from pinterest_art_bot.museums.registry import MuseumRegistry
+
+        original = cli_module.build_application
+
+        def fake_build(settings):
+            app = original(settings)
+            registry = MuseumRegistry()
+            for source in ("artic", "met", "cleveland"):
+                registry.register(type("Provider", (), {"source_id": source})())
+            app.registry = registry
+
+            async def fake_run(request):
+                return run(request)
+
+            app.runner.run = fake_run
+            return app
+
+        monkeypatch.setattr(cli_module, "build_application", fake_build)
+
+    def test_moves_to_the_next_source_after_a_discovery_failure(
+        self, monkeypatch, capsys, isolated_env
+    ):
+        from pinterest_art_bot.pipeline.models import PipelineRunSummary
+        from pinterest_art_bot.pipeline.runner import PipelineDiscoveryError
+
+        seen: list[str] = []
+
+        def run(request):
+            seen.append(request.museum)
+            if request.museum == "artic":
+                raise PipelineDiscoveryError("artic", RuntimeError("HTTP 410"))
+            return PipelineRunSummary(run_id="run_fallback", museum=request.museum, fetched=2)
+
+        self._patch_app(monkeypatch, run)
+
+        assert main(["ingest", "--fallback"]) == EXIT_OK
+        captured = capsys.readouterr()
+        assert seen == ["artic", "met"]
+        assert "trying the next source" in captured.err
+        assert "Sources Tried:                  artic, met" in captured.out
+        assert "Museum:                         met" in captured.out
+
+    def test_moves_on_when_a_source_returns_nothing(self, monkeypatch, capsys, isolated_env):
+        from pinterest_art_bot.pipeline.models import PipelineRunSummary
+
+        seen: list[str] = []
+
+        def run(request):
+            seen.append(request.museum)
+            fetched = 0 if request.museum == "artic" else 3
+            return PipelineRunSummary(run_id="run_fallback", museum=request.museum, fetched=fetched)
+
+        self._patch_app(monkeypatch, run)
+
+        assert main(["ingest", "--fallback"]) == EXIT_OK
+        assert seen == ["artic", "met"]
+        assert "returned no candidates" in capsys.readouterr().err
+
+    def test_without_fallback_a_failure_is_reported(self, monkeypatch, capsys, isolated_env):
+        from pinterest_art_bot.pipeline.runner import PipelineDiscoveryError
+
+        seen: list[str] = []
+
+        def run(request):
+            seen.append(request.museum)
+            raise PipelineDiscoveryError(request.museum, RuntimeError("HTTP 410"))
+
+        self._patch_app(monkeypatch, run)
+
+        assert main(["ingest"]) == EXIT_ERROR
+        assert seen == ["artic"]
+        assert "Discovery failed for 'artic'" in capsys.readouterr().err
+
+    def test_all_sources_failing_is_an_error(self, monkeypatch, capsys, isolated_env):
+        from pinterest_art_bot.pipeline.runner import PipelineDiscoveryError
+
+        def run(request):
+            raise PipelineDiscoveryError(request.museum, RuntimeError("HTTP 503"))
+
+        self._patch_app(monkeypatch, run)
+
+        assert main(["ingest", "--fallback"]) == EXIT_ERROR
+        assert "HTTP 503" in capsys.readouterr().err
+
 
 class TestPinterestCommands:
     def test_boards_sync_requires_token(self, capsys, isolated_env):
@@ -136,11 +274,31 @@ class TestPinterestCommands:
         assert main(["reconcile"]) == EXIT_OK
         assert "Ambiguous records examined: 0" in capsys.readouterr().out
 
+    def test_boards_sync_report_only_prints_not_written(self, monkeypatch, capsys, isolated_env):
+        import pinterest_art_bot.cli as cli_module
+
+        monkeypatch.setattr(cli_module, "require_pinterest_client", lambda settings: StubBuilder())
+        assert main(["boards-sync", "--report-only"]) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "Config NOT written (report only)." in out
+        assert "Config written to:" not in out
+        assert not isolated_env.boards_config_file.exists()
+
+    def test_boards_sync_prints_config_written_by_default(self, monkeypatch, capsys, isolated_env):
+        import pinterest_art_bot.cli as cli_module
+
+        monkeypatch.setattr(cli_module, "require_pinterest_client", lambda settings: StubBuilder())
+        assert main(["boards-sync"]) == EXIT_OK
+        out = capsys.readouterr().out
+        assert f"Config written to:  {isolated_env.boards_config_file}" in out
+        assert "Config NOT written" not in out
+        assert isolated_env.boards_config_file.exists()
+
 
 class StubBuilder:
     """Minimal Pinterest double for CLI wiring tests."""
 
-    async def list_boards(self):
+    async def list_boards(self, *, max_pages: int = 10):
         return []
 
     async def list_board_pins(self, board_id, *, limit=None):
@@ -434,6 +592,22 @@ class TestRunHistoryAndMetrics:
         out = capsys.readouterr().out
         assert "Activity (24h)" in out
         assert "ambiguous_open" in out
+        assert "Destination" in out
+        assert "museum (artwork URL)" in out
+
+    def test_status_shows_custom_destination_host(self, monkeypatch, capsys, isolated_env):
+        import pinterest_art_bot.cli as cli_module
+
+        custom_config = isolated_env.model_copy(
+            update={
+                "pinterest_pin_destination_url": "https://www.instagram.com/example_account/",
+            }
+        )
+        monkeypatch.setattr(cli_module, "get_settings", lambda: custom_config)
+        assert main(["status", "--json"]) == EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["destination"]["mode"] == "custom"
+        assert payload["destination"]["host"] == "www.instagram.com"
 
 
 class TestPreflight:
@@ -486,6 +660,248 @@ class TestPreflight:
         blockers = [c for c in payload["checks"] if c["status"] == "blocker"]
         assert blockers
         assert all(check["remedy"] for check in blockers), "a blocker must say what to do"
+
+    def test_discovery_failure_names_alternatives(self, monkeypatch, capsys, isolated_env):
+        import pinterest_art_bot.cli as cli_module
+
+        original = cli_module.build_application
+
+        def fake_build(settings):
+            app = original(settings)
+
+            async def boom(request):
+                raise RuntimeError("HTTP 410")
+
+            app.runner.run = boom
+            return app
+
+        monkeypatch.setattr(cli_module, "build_application", fake_build)
+        main(["preflight", "--museum", "artic", "--limit", "2", "--json"])
+        payload = json.loads(capsys.readouterr().out)
+        check = next(c for c in payload["checks"] if c["name"] == "museum reachability")
+        assert check["status"] == "blocker"
+        assert "HTTP 410" in check["detail"]
+        assert "ingest --fallback" in check["remedy"]
+        assert "met" in check["remedy"]
+
+    def test_ai_curation_is_reported(self, capsys, isolated_env):
+        main(["preflight", "--limit", "2", "--json"])
+        payload = json.loads(capsys.readouterr().out)
+        names = {check["name"]: check["status"] for check in payload["checks"]}
+        assert names["AI curation"] == "blocker"
+
+    def test_preflight_reports_destination_and_warns_on_custom_url(
+        self, monkeypatch, capsys, isolated_env
+    ):
+        main(["preflight", "--limit", "2", "--skip-pinterest", "--json"])
+        default_payload = json.loads(capsys.readouterr().out)
+        default_checks = {c["name"]: c for c in default_payload["checks"]}
+        assert default_checks["pin destination"]["status"] == "ok"
+        assert "museum" in default_checks["pin destination"]["detail"]
+        assert "custom destination link" not in default_checks
+
+        import pinterest_art_bot.cli as cli_module
+
+        custom_config = isolated_env.model_copy(
+            update={
+                "pinterest_pin_destination_url": "https://www.instagram.com/example_account/",
+            }
+        )
+        monkeypatch.setattr(cli_module, "get_settings", lambda: custom_config)
+        main(["preflight", "--limit", "2", "--skip-pinterest", "--json"])
+        custom_payload = json.loads(capsys.readouterr().out)
+        custom_checks = {c["name"]: c for c in custom_payload["checks"]}
+        assert custom_checks["pin destination"]["status"] == "ok"
+        assert "www.instagram.com" in custom_checks["pin destination"]["detail"]
+        assert custom_checks["custom destination link"]["status"] == "warning"
+        assert "PINTEREST_MAX_PINS_PER_DAY" in custom_checks["custom destination link"]["remedy"]
+
+
+class TestStateBackupRestore:
+    """Operators need a supported way to snapshot and restore authoritative state."""
+
+    def _state_database(self, isolated_env):
+        from pinterest_art_bot.state.factory import create_state_repository
+
+        repo = create_state_repository(isolated_env)
+        repo.close()
+
+    def test_backup_then_restore_round_trip(self, isolated_env, tmp_path, capsys):
+        self._state_database(isolated_env)
+        backup = tmp_path / "backup.db"
+
+        assert main(["state", "backup", "--destination", str(backup)]) == EXIT_OK
+        assert backup.is_file()
+
+        restored = tmp_path / "restored.db"
+        assert (
+            main(
+                [
+                    "state",
+                    "restore",
+                    "--source",
+                    str(backup),
+                    "--destination",
+                    str(restored),
+                    "--environment",
+                    "production",
+                ]
+            )
+            == EXIT_OK
+        )
+        assert restored.is_file()
+        assert "Restored" in capsys.readouterr().out
+
+    def test_backup_json_reports_paths(self, isolated_env, tmp_path, capsys):
+        self._state_database(isolated_env)
+        backup = tmp_path / "backup.db"
+
+        assert main(["state", "backup", "--destination", str(backup), "--json"]) == EXIT_OK
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["action"] == "backup"
+        assert payload["destination"] == str(backup)
+
+    def test_existing_destination_is_never_overwritten(self, isolated_env, tmp_path, capsys):
+        self._state_database(isolated_env)
+        backup = tmp_path / "backup.db"
+        assert main(["state", "backup", "--destination", str(backup)]) == EXIT_OK
+
+        assert main(["state", "backup", "--destination", str(backup)]) == EXIT_ERROR
+        assert "already exists" in capsys.readouterr().err
+
+    def test_restore_refuses_an_environment_mismatch(self, isolated_env, tmp_path):
+        self._state_database(isolated_env)
+        backup = tmp_path / "backup.db"
+        assert main(["state", "backup", "--destination", str(backup)]) == EXIT_OK
+
+        restored = tmp_path / "sandbox.db"
+        assert (
+            main(
+                [
+                    "state",
+                    "restore",
+                    "--source",
+                    str(backup),
+                    "--destination",
+                    str(restored),
+                    "--environment",
+                    "sandbox",
+                ]
+            )
+            == EXIT_ERROR
+        )
+        assert not restored.exists()
+
+    def test_restore_rejects_a_corrupt_source(self, tmp_path, capsys):
+        bad = tmp_path / "bad.db"
+        bad.write_bytes(b"not sqlite")
+        restored = tmp_path / "restored.db"
+
+        assert (
+            main(
+                [
+                    "state",
+                    "restore",
+                    "--source",
+                    str(bad),
+                    "--destination",
+                    str(restored),
+                    "--environment",
+                    "production",
+                ]
+            )
+            == EXIT_ERROR
+        )
+        assert not restored.exists()
+        assert "restore failed" in capsys.readouterr().err
+
+    def test_missing_transfer_arguments_are_usage_errors(self, isolated_env, tmp_path):
+        self._state_database(isolated_env)
+        backup = tmp_path / "backup.db"
+        assert main(["state", "backup", "--destination", str(backup)]) == EXIT_OK
+
+        assert main(["state", "backup"]) == EXIT_USAGE
+        assert main(["state", "restore", "--destination", str(tmp_path / "out.db")]) == EXIT_USAGE
+        assert main(["state", "restore", "--source", str(backup)]) == EXIT_USAGE
+        assert (
+            main(["state", "restore", "--source", str(backup), "--destination", "x.db"])
+            == EXIT_USAGE
+        )
+
+    def test_missing_backup_source_is_an_error(self, tmp_path, capsys):
+        missing = tmp_path / "missing.db"
+        destination = tmp_path / "out.db"
+
+        assert (
+            main(["state", "backup", "--source", str(missing), "--destination", str(destination)])
+            == EXIT_ERROR
+        )
+        assert not destination.exists()
+        assert "backup failed" in capsys.readouterr().err
+
+    def test_restore_never_overwrites_an_existing_destination(self, isolated_env, tmp_path, capsys):
+        self._state_database(isolated_env)
+        backup = tmp_path / "backup.db"
+        assert main(["state", "backup", "--destination", str(backup)]) == EXIT_OK
+
+        existing = tmp_path / "existing.db"
+        existing.write_text("keep me")
+        assert (
+            main(
+                [
+                    "state",
+                    "restore",
+                    "--source",
+                    str(backup),
+                    "--destination",
+                    str(existing),
+                    "--environment",
+                    "production",
+                ]
+            )
+            == EXIT_ERROR
+        )
+        assert existing.read_text() == "keep me"
+        assert "already exists" in capsys.readouterr().err
+
+    def test_ai_budget_snapshot_uses_the_ai_environment(self, tmp_path):
+        from pinterest_art_bot.ai.ledger import SqliteAIBudgetLedger
+
+        ledger = SqliteAIBudgetLedger(tmp_path / "budget.db")
+        ledger.close()
+        backup = tmp_path / "budget-backup.db"
+
+        assert (
+            main(
+                [
+                    "state",
+                    "backup",
+                    "--source",
+                    str(ledger.path),
+                    "--destination",
+                    str(backup),
+                ]
+            )
+            == EXIT_OK
+        )
+
+        restored = tmp_path / "budget-restored.db"
+        assert (
+            main(
+                [
+                    "state",
+                    "restore",
+                    "--source",
+                    str(backup),
+                    "--destination",
+                    str(restored),
+                    "--environment",
+                    "ai-budget",
+                ]
+            )
+            == EXIT_OK
+        )
+        assert restored.is_file()
 
 
 class TestScheduleLockLifecycle:

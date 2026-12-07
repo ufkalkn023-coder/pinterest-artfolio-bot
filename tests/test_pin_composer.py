@@ -299,3 +299,85 @@ class TestPublicCopyQuality:
         assert "License: Public domain" in meta.description
         assert "{" not in meta.description, "unrendered placeholder"
         assert "{" not in meta.title
+
+
+class TestDestinationAndCallToAction:
+    def test_default_uses_museum_link_and_no_forced_source_line(self):
+        meta = PinComposer().compose(
+            artwork(),
+            "impressionism",
+            evaluation(RightsStatus.CC0),
+            BOARD,
+        )
+        assert meta.link == "https://www.metmuseum.org/art/1"
+        assert "Source:" not in meta.description
+
+    def test_destination_override_sets_link_and_guarantees_source_attribution(self):
+        from pinterest_art_bot.pipeline.pin_templates import PinTemplate, PinTextConfig
+
+        dest = "https://www.instagram.com/example_account/"
+        composer = PinComposer(
+            destination_url=dest,
+            text_config=PinTextConfig(default=PinTemplate(description="Minimal copy.")),
+        )
+        meta = composer.compose(artwork(), "impressionism", evaluation(RightsStatus.CC0), BOARD)
+        assert meta.link == dest
+        assert "Source: The Metropolitan Museum of Art (https://www.metmuseum.org/art/1)" in (
+            meta.description
+        )
+        assert LICENSE_URLS[RightsStatus.CC0] in meta.description
+
+    def test_destination_override_keeps_short_source_when_url_does_not_fit(self):
+        dest = "https://www.instagram.com/example_account/"
+        composer = PinComposer(destination_url=dest, description_max_length=140)
+        meta = composer.compose(artwork(), "impressionism", evaluation(RightsStatus.CC0), BOARD)
+        assert len(meta.description) <= 140
+        assert "Source: The Metropolitan Museum of Art" in meta.description
+        assert LICENSE_URLS[RightsStatus.CC0] in meta.description
+
+    def test_call_to_action_added_as_own_block(self):
+        dest = "https://www.instagram.com/example_account/"
+        cta = "Follow @example_account for daily museum highlights."
+        composer = PinComposer(destination_url=dest, call_to_action=cta)
+        meta = composer.compose(artwork(), "impressionism", evaluation(RightsStatus.CC0), BOARD)
+        assert f"\n{cta}\n" in meta.description
+
+    def test_very_long_cta_is_shortened_while_disclosure_and_source_survive(self):
+        dest = "https://www.instagram.com/example_account/"
+        cta = "Follow our gallery! " * 100
+        composer = PinComposer(destination_url=dest, call_to_action=cta)
+        meta = composer.compose(artwork(), "impressionism", evaluation(RightsStatus.CC0), BOARD)
+        assert len(meta.description) <= 800
+        assert LICENSE_URLS[RightsStatus.CC0] in meta.description
+        assert "Source: The Metropolitan Museum of Art (https://www.metmuseum.org/art/1)" in (
+            meta.description
+        )
+
+    def test_long_body_drops_cta_first_without_touching_disclosure(self):
+        from pinterest_art_bot.pipeline.pin_templates import PinTemplate, PinTextConfig
+
+        dest = "https://www.instagram.com/example_account/"
+        composer = PinComposer(
+            destination_url=dest,
+            call_to_action="Follow for more art.",
+            text_config=PinTextConfig(default=PinTemplate(description="x" * 1000)),
+        )
+        meta = composer.compose(artwork(), "impressionism", evaluation(RightsStatus.CC0), BOARD)
+        assert len(meta.description) <= 800
+        assert "Follow for more art." not in meta.description
+        assert LICENSE_URLS[RightsStatus.CC0] in meta.description
+        assert "Source: The Metropolitan Museum of Art" in meta.description
+
+    def test_compose_analysis_uses_destination_override_and_cta(self):
+        from pinterest_art_bot.ai.models import ArtworkAnalysis
+        from tests.test_ai_analysis import analysis_data
+
+        dest = "https://www.instagram.com/example_account/"
+        cta = "See daily art stories on our profile."
+        composer = PinComposer(destination_url=dest, call_to_action=cta)
+        analysis = ArtworkAnalysis.model_validate(analysis_data())
+        meta = composer.compose_analysis(artwork(), analysis, evaluation(RightsStatus.CC0), BOARD)
+        assert meta.link == dest
+        assert cta in meta.description
+        assert "Source: The Metropolitan Museum of Art" in meta.description
+        assert LICENSE_URLS[RightsStatus.CC0] in meta.description

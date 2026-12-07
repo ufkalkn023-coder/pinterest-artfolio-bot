@@ -16,6 +16,7 @@ Key characteristics:
 
 from __future__ import annotations
 
+import httpx
 import structlog
 from httpx import AsyncClient
 
@@ -26,6 +27,10 @@ from pinterest_art_bot.museums.http import MuseumApiError, MuseumHttpClient
 logger = structlog.get_logger()
 
 MET_BASE_URL = "https://collectionapi.metmuseum.org/public/collection/v1"
+MET_SEARCH_URL = "https://collectionapi.metmuseum.org/public/collection/v1.1/search"
+MET_SEARCH_MAX_LIMIT = 500
+# 20 requests * 500 IDs = up to 10,000 IDs per discovery call, well under Met's 80 req/s limit.
+MET_MAX_SEARCH_REQUESTS = 20
 
 
 class MetMuseumProvider(MuseumProvider):
@@ -64,62 +69,175 @@ class MetMuseumProvider(MuseumProvider):
         signal, so downstream classification has evidence to work with instead
         of a date guess.
         """
-        object_ids, total = await self._collect_candidate_ids(page_size, offset)
+        object_ids, total, has_unfetched = await self._collect_candidate_ids(page_size, offset)
 
-        start = int(offset or 0)
+        start = max(0, int(offset or 0))
+        if not object_ids and has_unfetched:
+            raise MuseumApiError(
+                f"Met discovery request cap ({MET_MAX_SEARCH_REQUESTS}) reached "
+                f"before reaching offset {start}."
+            )
+
         artworks: list[Artwork] = []
-        current_idx = start
+        scanned = 0
 
-        # Scan objects until we reach page_size or exhaust the list.
-        while current_idx < len(object_ids) and len(artworks) < page_size:
-            obj_id = object_ids[current_idx]
-            current_idx += 1
+        # Scan objects in the fetched window until we reach page_size or exhaust it.
+        while scanned < len(object_ids) and len(artworks) < page_size:
+            obj_id = object_ids[scanned]
+            scanned += 1
             artwork = await self._fetch_candidate(str(obj_id))
             if artwork is not None and _is_publishable_candidate(artwork):
                 artworks.append(artwork)
 
+        has_more = (scanned < len(object_ids) or has_unfetched) and scanned > 0
         return DiscoveryPage(
             artworks=artworks,
             total_count=total,
-            has_more=current_idx < len(object_ids),
-            next_offset=current_idx if current_idx < len(object_ids) else None,
+            has_more=has_more,
+            next_offset=start + scanned if has_more else None,
         )
 
     async def _collect_candidate_ids(
         self,
         page_size: int,
         offset: int | None,
-    ) -> tuple[list[int], int]:
-        """Gather object IDs to scan, from painting departments or highlights."""
-        departments = await self._painting_department_ids()
-        start = int(offset or 0)
-        want = start + page_size * 3  # over-fetch: most records are filtered out
+    ) -> tuple[list[int], int, bool]:
+        """Gather the [offset, offset + page_size * 3) window of candidate IDs.
 
-        if not departments:
-            data = await self._client.get_json(
-                f"{MET_BASE_URL}/search",
-                params={"isHighlight": "true", "hasImages": "true", "q": "*"},
-            )
-            ids = [int(i) for i in (data.get("objectIDs") or [])]
-            return ids, int(data.get("total", len(ids)))
+        Translates the global discovery offset into (department index, local
+        offset) using each department's reported total so large prefixes are
+        never re-downloaded. Bounded by MET_MAX_SEARCH_REQUESTS.
+        """
+        departments = await self._painting_department_ids()
+        start = max(0, int(offset or 0))
+        window_size = max(0, page_size * 3)  # over-fetch: most records are filtered out
+        max_requests = MET_MAX_SEARCH_REQUESTS
 
         object_ids: list[int] = []
-        total = 0
-        for department_id in departments:
-            if len(object_ids) >= want:
-                break
-            data = await self._client.get_json(
-                f"{MET_BASE_URL}/search",
-                params={
-                    "departmentId": department_id,
-                    "hasImages": "true",
-                    "q": "*",
-                },
+        if not departments:
+            total, _, has_unfetched = await self._collect_from_search(
+                {"isHighlight": "true", "hasImages": "true", "q": "*"},
+                search_offset=start,
+                want_count=window_size,
+                object_ids=object_ids,
+                requests_made=0,
+                max_requests=max_requests,
             )
-            page_ids = [int(i) for i in (data.get("objectIDs") or [])]
-            object_ids.extend(page_ids)
-            total += int(data.get("total", len(page_ids)))
+            return object_ids, total, has_unfetched
 
+        total = 0
+        cumulative_offset = 0
+        requests_made = 0
+        has_unfetched = False
+
+        for department_id in departments:
+            remaining_window = window_size - len(object_ids)
+            if remaining_window <= 0:
+                has_unfetched = True
+                break
+            if requests_made >= max_requests:
+                has_unfetched = True
+                break
+
+            base_params = {"departmentId": department_id, "hasImages": "true", "q": "*"}
+            if start > cumulative_offset:
+                # Probe only total (limit=1) to skip departments entirely before start.
+                _, dept_total = await self._search_page(
+                    {**base_params, "limit": "1", "offset": "0"}
+                )
+                requests_made += 1
+                total += dept_total
+                if cumulative_offset + dept_total <= start:
+                    cumulative_offset += dept_total
+                    continue
+                local_offset = start - cumulative_offset
+            else:
+                local_offset = 0
+                dept_total, requests_made, dept_has_unfetched = await self._collect_from_search(
+                    base_params,
+                    search_offset=local_offset,
+                    want_count=remaining_window,
+                    object_ids=object_ids,
+                    requests_made=requests_made,
+                    max_requests=max_requests,
+                )
+                total += dept_total
+                cumulative_offset += dept_total
+                if dept_has_unfetched:
+                    has_unfetched = True
+                continue
+
+            _, requests_made, dept_has_unfetched = await self._collect_from_search(
+                base_params,
+                search_offset=local_offset,
+                want_count=remaining_window,
+                object_ids=object_ids,
+                requests_made=requests_made,
+                max_requests=max_requests,
+            )
+            cumulative_offset += dept_total
+            if dept_has_unfetched:
+                has_unfetched = True
+
+        return object_ids, total, has_unfetched
+
+    async def _collect_from_search(
+        self,
+        base_params: dict[str, str],
+        *,
+        search_offset: int,
+        want_count: int,
+        object_ids: list[int],
+        requests_made: int,
+        max_requests: int,
+    ) -> tuple[int, int, bool]:
+        """Page through v1.1/search from search_offset until want_count, exhaustion, or cap."""
+        collected = 0
+        query_total = 0
+
+        while collected < want_count:
+            if requests_made >= max_requests:
+                return query_total, requests_made, True
+
+            remaining = want_count - collected
+            page_limit = min(MET_SEARCH_MAX_LIMIT, max(remaining, 1))
+            params = {
+                **base_params,
+                "limit": str(page_limit),
+                "offset": str(search_offset),
+            }
+            page_ids, query_total = await self._search_page(params)
+            requests_made += 1
+
+            if not page_ids:
+                return query_total, requests_made, False
+
+            object_ids.extend(page_ids)
+            collected += len(page_ids)
+            search_offset += len(page_ids)
+
+            if search_offset >= query_total:
+                return query_total, requests_made, False
+
+        return query_total, requests_made, search_offset < query_total
+
+    async def _search_page(self, params: dict[str, str]) -> tuple[list[int], int]:
+        """Execute one v1.1/search request and return (object_ids, total)."""
+        try:
+            data = await self._client.get_json(MET_SEARCH_URL, params=params)
+        except httpx.HTTPStatusError as exc:
+            raise MuseumApiError(
+                f"Met search failed with HTTP {exc.response.status_code} for {MET_SEARCH_URL}",
+                status_code=exc.response.status_code,
+            ) from exc
+
+        if not isinstance(data, dict):
+            raise MuseumApiError(
+                f"Met search returned unexpected payload type: {type(data).__name__}"
+            )
+
+        object_ids = [int(i) for i in (data.get("objectIDs") or [])]
+        total = int(data.get("total", len(object_ids)))
         return object_ids, total
 
     async def _painting_department_ids(self) -> list[str]:
@@ -180,12 +298,15 @@ class MetMuseumProvider(MuseumProvider):
         return self._translate(data)
 
     async def search(self, query: SearchQuery) -> DiscoveryPage:
-        """Search the Met collection."""
-        params: dict[str, str] = {}
-        if query.query:
-            params["q"] = query.query
-        else:
-            params["q"] = "*"
+        """Search the Met collection using v1.1 pagination."""
+        start = max(0, int(query.offset or 0))
+        limit = min(max(1, query.page_size), MET_SEARCH_MAX_LIMIT)
+
+        params: dict[str, str] = {
+            "q": query.query or "*",
+            "limit": str(limit),
+            "offset": str(start),
+        }
         if query.public_domain_only:
             params["isPublicDomain"] = "true"
         if query.has_images:
@@ -193,16 +314,8 @@ class MetMuseumProvider(MuseumProvider):
         if query.department:
             params["departmentId"] = query.department
 
-        resp = await self._client.get(f"{MET_BASE_URL}/search", params=params)
-        resp.raise_for_status()
-        data = resp.json()
-
-        object_ids: list[int] = data.get("objectIDs") or []
-        total = data.get("total", len(object_ids))
-
-        start = int(query.offset or 0)
-        end = start + query.page_size
-        page_ids = object_ids[start:end]
+        object_ids, total = await self._search_page(params)
+        page_ids = object_ids[:limit]
 
         artworks: list[Artwork] = []
         for obj_id in page_ids:
@@ -210,11 +323,13 @@ class MetMuseumProvider(MuseumProvider):
             if artwork is not None:
                 artworks.append(artwork)
 
+        end = start + len(page_ids)
+        has_more = bool(page_ids) and end < total
         return DiscoveryPage(
             artworks=artworks,
             total_count=total,
-            has_more=end < len(object_ids),
-            next_offset=end if end < len(object_ids) else None,
+            has_more=has_more,
+            next_offset=end if has_more else None,
         )
 
     async def _fetch_candidate(self, object_id: str) -> Artwork | None:

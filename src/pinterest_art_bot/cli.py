@@ -7,7 +7,7 @@ Commands:
     ai-usage      show observed AI usage and configured limits
     boards-sync   resolve Pinterest board IDs into config/boards.yaml
     reconcile     resolve AMBIGUOUS writes left by network failures
-    state         inspect publication state
+    state         inspect publication state; backup/restore a SQLite database
     schedule      run the gated production loop
 
 Every production write is guarded twice: by the safety switches in settings and
@@ -18,9 +18,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import sqlite3
 import sys
-from datetime import UTC, date, datetime
+import webbrowser
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -28,6 +32,7 @@ from pydantic import ValidationError
 
 from pinterest_art_bot.ai.budget import estimate_text_token_cost_usd
 from pinterest_art_bot.analytics.ingestion import AnalyticsIngestor
+from pinterest_art_bot.analytics.models import PinMetricSnapshot
 from pinterest_art_bot.bootstrap import (
     Application,
     build_application,
@@ -35,6 +40,7 @@ from pinterest_art_bot.bootstrap import (
     require_pinterest_client,
 )
 from pinterest_art_bot.config.settings import Settings, get_settings
+from pinterest_art_bot.curation.optimizer import GrowthOptimizationPolicy, board_performance
 from pinterest_art_bot.domain.publication import (
     RETRYABLE_PUBLICATION_STATES,
     PublicationRecord,
@@ -46,8 +52,10 @@ from pinterest_art_bot.pinterest.boards_sync import sync_board_ids, write_boards
 from pinterest_art_bot.pinterest.errors import PinterestError
 from pinterest_art_bot.pinterest.reconciliation import AmbiguousWriteReconciler
 from pinterest_art_bot.pipeline.lock import LockUnavailableError
-from pinterest_art_bot.pipeline.models import DiscoveryMode, DiscoveryRequest
+from pinterest_art_bot.pipeline.models import DiscoveryMode, DiscoveryRequest, PipelineRunSummary
+from pinterest_art_bot.pipeline.runner import PipelineDiscoveryError
 from pinterest_art_bot.pipeline.scheduler import ScheduleDisabledError, Scheduler
+from pinterest_art_bot.state.backup import backup_database, restore_database
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -140,7 +148,16 @@ def create_parser() -> argparse.ArgumentParser:
     )
     ingest.add_argument("--page-size", type=int, default=None, help="Museum page size.")
     ingest.add_argument("--max-pages", type=int, default=None, help="Maximum pages per run.")
-    ingest.add_argument("--offset", type=int, default=0, help="Starting discovery offset.")
+    ingest.add_argument("--offset", type=int, default=None, help="Starting discovery offset.")
+    ingest.add_argument(
+        "--fallback",
+        action="store_true",
+        default=False,
+        help=(
+            "Try the other configured museums when the selected source fails discovery "
+            "or returns no candidates (not valid with --mode object-id)."
+        ),
+    )
     ingest.add_argument(
         "--publish",
         action="store_true",
@@ -171,6 +188,16 @@ def create_parser() -> argparse.ArgumentParser:
         "--sandbox",
         action="store_true",
         help="Use isolated Sandbox credentials and state storage.",
+    )
+
+    growth_report = subparsers.add_parser(
+        "growth-report", help="Summarize board engagement and optimizer readiness."
+    )
+    growth_report.add_argument(
+        "--days", type=int, default=30, help="Trailing analytics window in days (default: 30)."
+    )
+    growth_report.add_argument(
+        "--json", action="store_true", default=False, help="Emit JSON output."
     )
 
     ai_usage = subparsers.add_parser(
@@ -250,13 +277,31 @@ def create_parser() -> argparse.ArgumentParser:
     )
     retry.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
 
-    state = subparsers.add_parser("state", help="Inspect publication state.")
+    state = subparsers.add_parser(
+        "state", help="Inspect publication state or back up/restore a SQLite database."
+    )
     state.add_argument(
         "action",
-        choices=["counts", "list", "ambiguous", "dry-runs", "runs"],
-        help="What to show.",
+        choices=["counts", "list", "ambiguous", "dry-runs", "runs", "backup", "restore"],
+        help="What to do.",
     )
     state.add_argument("--limit", type=int, default=20, help="Maximum records to list.")
+    state.add_argument(
+        "--source",
+        default=None,
+        help="Database to back up or restore from (backup defaults to the state DB).",
+    )
+    state.add_argument(
+        "--destination",
+        default=None,
+        help="New database file to create; existing files are never overwritten.",
+    )
+    state.add_argument(
+        "--environment",
+        choices=["production", "sandbox", "ai-budget"],
+        default=None,
+        help="Expected environment label of a backup (required for restore).",
+    )
     state.add_argument("--json", action="store_true", default=False, help="Emit JSON output.")
 
     schedule = subparsers.add_parser(
@@ -269,6 +314,34 @@ def create_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Stop after N iterations (default: from settings).",
+    )
+    schedule.add_argument(
+        "--analytics",
+        action="store_true",
+        default=False,
+        help="Refresh Pin analytics after each successful scheduled run.",
+    )
+
+    oauth_login = subparsers.add_parser(
+        "oauth-login",
+        help="Obtain a Pinterest OAuth token with pins:write scope via browser login.",
+    )
+    oauth_login.add_argument(
+        "--env-file",
+        type=Path,
+        default=Path(".env"),
+        help="Path to the .env file to update (default: .env).",
+    )
+
+    oauth_refresh = subparsers.add_parser(
+        "oauth-refresh",
+        help="Refresh the Pinterest OAuth access token using PINTEREST_REFRESH_TOKEN.",
+    )
+    oauth_refresh.add_argument(
+        "--env-file",
+        type=Path,
+        default=Path(".env"),
+        help="Path to the .env file to update (default: .env).",
     )
 
     return parser
@@ -334,6 +407,19 @@ def run_preflight(app: Application, args: argparse.Namespace) -> int:
 def run_status(app: Application, args: argparse.Namespace) -> int:
     """Report safety switches, providers, boards, and state location."""
     settings = app.settings
+    custom_destination = settings.pinterest_pin_destination_url
+    destination_host = urlsplit(custom_destination).hostname if custom_destination else None
+    expires_at = settings.pinterest_access_token_expires_at
+    expires_iso = (
+        expires_at.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        if expires_at is not None
+        else None
+    )
+    visual_safety_mode = (
+        "ai_visual_review"
+        if settings.ai_curation_enabled
+        else ("text_only_without_ai" if settings.publish_without_ai_review else "disabled")
+    )
     payload: dict[str, Any] = {
         "safety_switches": {
             "publish_to_pinterest": settings.publish_to_pinterest,
@@ -342,12 +428,16 @@ def run_status(app: Application, args: argparse.Namespace) -> int:
                 settings.pinterest_production_schedule_enabled
             ),
             "rights_enforce_strict": settings.rights_enforce_strict,
+            "ai_curation_enabled": settings.ai_curation_enabled,
+            "publish_without_ai_review": settings.publish_without_ai_review,
         },
         "capabilities": {
             "pinterest_configured": settings.is_pinterest_configured,
+            "access_token_expires_at": expires_iso,
             "can_publish": settings.can_publish,
             "can_create_boards": settings.can_create_boards,
             "can_schedule": settings.can_schedule,
+            "visual_safety_mode": visual_safety_mode,
         },
         "limits": {
             "max_pins_per_run": settings.effective_max_pins_per_run,
@@ -355,10 +445,16 @@ def run_status(app: Application, args: argparse.Namespace) -> int:
             "default_museum": settings.default_museum,
             "default_limit": settings.default_museum_limit,
         },
+        "destination": {
+            "mode": "custom" if custom_destination else "museum",
+            "host": destination_host,
+            "has_call_to_action": bool(settings.pinterest_pin_call_to_action.strip()),
+        },
         "retention": {
             "dry_run_plans_seconds": settings.state_dry_run_retention_seconds,
             "runs_seconds": settings.state_run_retention_seconds,
             "rejected_fingerprints_seconds": settings.state_fingerprint_retention_seconds,
+            "metric_snapshots_seconds": settings.state_metric_retention_seconds,
         },
         "reconcile": {
             "max_records": settings.reconcile_max_records,
@@ -378,6 +474,35 @@ def run_status(app: Application, args: argparse.Namespace) -> int:
     metrics = asyncio.run(collect_metrics(app.state_repo))
     payload["metrics"] = metrics.model_dump(mode="json")
     payload["warnings"] = metrics.warnings()
+    if expires_at is not None:
+        remaining = expires_at.astimezone(UTC) - datetime.now(UTC)
+        if remaining <= timedelta(0):
+            payload["warnings"].append(
+                f"PINTEREST_ACCESS_TOKEN expired at {expires_iso}; "
+                "run `pinterest-art-bot oauth-refresh`."
+            )
+        elif remaining < timedelta(days=7):
+            payload["warnings"].append(
+                f"PINTEREST_ACCESS_TOKEN expires at {expires_iso} (under 7 days remaining); "
+                "run `pinterest-art-bot oauth-refresh`."
+            )
+
+    snapshot_count = asyncio.run(app.state_repo.count_metric_snapshots())
+    history_complete = snapshot_count <= settings.growth_snapshot_budget
+    payload["growth"] = {
+        "optimizer_enabled": settings.growth_optimizer_enabled,
+        "snapshot_budget": settings.growth_snapshot_budget,
+        "snapshot_count": snapshot_count,
+        "history_complete": history_complete,
+        "exploration_fraction": settings.growth_exploration_fraction,
+    }
+    if settings.growth_optimizer_enabled and not history_complete:
+        payload["warnings"].append(
+            f"{snapshot_count} analytics snapshots exceed GROWTH_SNAPSHOT_BUDGET="
+            f"{settings.growth_snapshot_budget}; the growth optimizer will stay disabled. "
+            "Raise the budget, shorten the analytics window, or lower "
+            "STATE_METRIC_RETENTION_SECONDS."
+        )
 
     if args.json:
         print(json.dumps(payload, indent=2))
@@ -395,6 +520,12 @@ def run_status(app: Application, args: argparse.Namespace) -> int:
     print(" Limits")
     for key, value in payload["limits"].items():
         print(f"   {key:<38} {value}")
+    print(" Destination")
+    destination_label = (
+        f"custom ({destination_host})" if destination_host else "museum (artwork URL)"
+    )
+    print(f"   {'effective_destination':<38} {destination_label}")
+    print(f"   {'has_call_to_action':<38} {payload['destination']['has_call_to_action']}")
     print(" Paths")
     for key, value in payload["paths"].items():
         print(f"   {key:<38} {value}")
@@ -403,6 +534,11 @@ def run_status(app: Application, args: argparse.Namespace) -> int:
         f" Boards: {payload['boards']['with_board_id']}/{payload['boards']['total']} "
         "have a Pinterest board ID"
     )
+    print(" Growth")
+    print(f"   optimizer_enabled                {payload['growth']['optimizer_enabled']}")
+    print(f"   snapshot_count                   {payload['growth']['snapshot_count']}")
+    print(f"   snapshot_budget                  {payload['growth']['snapshot_budget']}")
+    print(f"   history_complete                 {payload['growth']['history_complete']}")
     print(" Activity (24h)")
     print(f"   published_24h                    {metrics.published_24h}")
     print(f"   runs_24h                         {metrics.runs_24h}")
@@ -417,6 +553,43 @@ def run_status(app: Application, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+async def _run_ingest_with_fallback(
+    app: Application,
+    request: DiscoveryRequest,
+    *,
+    fallback: bool,
+) -> tuple[PipelineRunSummary, list[str]]:
+    """Run discovery, optionally moving to another source after a discovery failure.
+
+    Only discovery failures are retried across sources; a source that returned
+    candidates is authoritative for that run, even when its yield is low.
+    """
+    museums = [request.museum]
+    if fallback:
+        museums.extend(source for source in app.registry.source_ids if source != request.museum)
+
+    attempted: list[str] = []
+    last_summary: PipelineRunSummary | None = None
+    for museum in museums:
+        attempted.append(museum)
+        try:
+            summary = await app.runner.run(request.model_copy(update={"museum": museum}))
+        except PipelineDiscoveryError as error:
+            if museum == museums[-1]:
+                raise
+            sys.stderr.write(f"WARNING: {error}; trying the next source.\n")
+            continue
+
+        last_summary = summary
+        if summary.fetched or museum == museums[-1]:
+            return summary, attempted
+        sys.stderr.write(f"WARNING: '{museum}' returned no candidates; trying the next source.\n")
+
+    if last_summary is None:  # pragma: no cover - the loop either returns or raises
+        raise PipelineDiscoveryError(request.museum, RuntimeError("no source available"))
+    return last_summary, attempted
+
+
 def run_ingest(app: Application, args: argparse.Namespace) -> int:
     """Execute a discovery run, publishing only when explicitly requested."""
     settings = app.settings
@@ -427,6 +600,9 @@ def run_ingest(app: Application, args: argparse.Namespace) -> int:
         return EXIT_USAGE
     if mode == DiscoveryMode.OBJECT_ID and not args.object_ids:
         sys.stderr.write("ERROR: --mode object-id requires --object-ids.\n")
+        return EXIT_USAGE
+    if args.fallback and mode == DiscoveryMode.OBJECT_ID:
+        sys.stderr.write("ERROR: --fallback is not valid with --mode object-id.\n")
         return EXIT_USAGE
     if args.publish and not settings.can_publish:
         sys.stderr.write(
@@ -454,7 +630,13 @@ def run_ingest(app: Application, args: argparse.Namespace) -> int:
         page_size=args.page_size or 25,
     )
 
-    summary = asyncio.run(app.runner.run(request))
+    try:
+        summary, attempted = asyncio.run(
+            _run_ingest_with_fallback(app, request, fallback=args.fallback)
+        )
+    except PipelineDiscoveryError as error:
+        sys.stderr.write(f"ERROR: {error}\n")
+        return EXIT_ERROR
 
     if args.json:
         print(summary.model_dump_json(indent=2))
@@ -466,6 +648,8 @@ def run_ingest(app: Application, args: argparse.Namespace) -> int:
     print("=" * 60)
     print(f" Run ID:                         {summary.run_id}")
     print(f" Museum:                         {summary.museum}")
+    if len(attempted) > 1:
+        print(f" Sources Tried:                  {', '.join(attempted)}")
     print(f" Mode:                           {'DRY-RUN' if summary.dry_run else 'PUBLISH'}")
     print(f" Candidates Fetched:             {summary.fetched}")
     print(f" Rights Approved:                {summary.rights_approved}")
@@ -543,7 +727,8 @@ def run_boards_sync(app: Application, args: argparse.Namespace) -> int:
             config, client, create_missing=args.create, max_pages=getattr(args, "max_pages", 10)
         )
     )
-    if not getattr(args, "report_only", False):
+    report_only = getattr(args, "report_only", False)
+    if not report_only:
         write_boards_config(config, path)
 
     if args.json:
@@ -565,7 +750,10 @@ def run_boards_sync(app: Application, args: argparse.Namespace) -> int:
     if report.ambiguous_names:
         print(f" Ambiguous names (skipped): {', '.join(report.ambiguous_names)}")
         print(" Pinterest has boards with identical names; rename one, then re-run sync.")
-    print(f" Config written to:  {path}")
+    if report_only:
+        print(" Config NOT written (report only).")
+    else:
+        print(f" Config written to:  {path}")
     print("=" * 60)
     return EXIT_OK
 
@@ -706,6 +894,74 @@ async def _retryable_records(
     return records[:limit]
 
 
+def run_state_transfer(settings: Settings, args: argparse.Namespace) -> int:
+    """Back up or restore a SQLite database without opening it for publication.
+
+    Restores always create a new file. The live state path is never overwritten
+    in place, so a failed restore cannot destroy authoritative history.
+    """
+    if args.action == "backup":
+        source = Path(args.source or settings.state_db_path).expanduser()
+        if not args.destination:
+            sys.stderr.write("ERROR: state backup requires --destination.\n")
+            return EXIT_USAGE
+        destination = Path(args.destination).expanduser()
+        try:
+            backup_database(source, destination)
+        except FileExistsError:
+            sys.stderr.write(f"ERROR: destination already exists: {destination}\n")
+            return EXIT_ERROR
+        except (ValueError, OSError, sqlite3.DatabaseError) as error:
+            sys.stderr.write(f"ERROR: backup failed: {error}\n")
+            return EXIT_ERROR
+        payload: dict[str, Any] = {
+            "action": "backup",
+            "source": str(source),
+            "destination": str(destination),
+        }
+    else:
+        if not args.source:
+            sys.stderr.write("ERROR: state restore requires --source.\n")
+            return EXIT_USAGE
+        if not args.destination:
+            sys.stderr.write("ERROR: state restore requires --destination.\n")
+            return EXIT_USAGE
+        if not args.environment:
+            sys.stderr.write(
+                "ERROR: state restore requires --environment (production, sandbox, or ai-budget).\n"
+            )
+            return EXIT_USAGE
+        source = Path(args.source).expanduser()
+        destination = Path(args.destination).expanduser()
+        try:
+            restore_database(source, destination, environment=args.environment)
+        except FileExistsError:
+            sys.stderr.write(f"ERROR: destination already exists: {destination}\n")
+            return EXIT_ERROR
+        except (ValueError, OSError, sqlite3.DatabaseError) as error:
+            sys.stderr.write(f"ERROR: restore failed: {error}\n")
+            return EXIT_ERROR
+        payload = {
+            "action": "restore",
+            "source": str(source),
+            "destination": str(destination),
+            "environment": args.environment,
+        }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+
+    if args.action == "backup":
+        print(f"Backup written: {payload['destination']}")
+    else:
+        print(
+            f"Restored {payload['source']} → {payload['destination']} "
+            f"(environment: {payload['environment']})"
+        )
+    return EXIT_OK
+
+
 def run_state(app: Application, args: argparse.Namespace) -> int:
     """Inspect publication state."""
     if args.action == "counts":
@@ -821,6 +1077,7 @@ def run_schedule(app: Application, args: argparse.Namespace) -> int:
         app.state_repo,
         app.settings,
         museum=args.museum or app.settings.default_museum,
+        analytics_enabled=args.analytics,
     )
 
     try:
@@ -886,6 +1143,118 @@ def run_analytics_ingest(app: Application, args: argparse.Namespace) -> int:
     return EXIT_ERROR if report.partial else EXIT_OK
 
 
+def run_growth_report(app: Application, args: argparse.Namespace) -> int:
+    """Summarize board engagement and make optimizer readiness visible."""
+    if not 1 <= args.days <= 365:
+        sys.stderr.write("ERROR: --days must be between 1 and 365.\n")
+        return EXIT_USAGE
+
+    end = datetime.now(UTC).date()
+    start = end - timedelta(days=args.days - 1)
+    budget = app.settings.growth_snapshot_budget
+    rows = asyncio.run(app.state_repo.recent_metric_snapshots(start, end, limit=budget + 1))
+    truncated = len(rows) > budget
+    if truncated:
+        rows = rows[:budget]
+
+    snapshots: list[PinMetricSnapshot] = []
+    skipped_malformed = 0
+    for row in rows:
+        try:
+            snapshots.append(PinMetricSnapshot.model_validate(row))
+        except ValidationError:
+            skipped_malformed += 1
+
+    policy = GrowthOptimizationPolicy(
+        recency_days=args.days,
+        exploration_fraction=app.settings.growth_exploration_fraction,
+    )
+    report = board_performance(snapshots, as_of=end, policy=policy)
+    boards_by_id = {
+        board.board_id: board for board in app.boards_config.boards if board.board_id is not None
+    }
+
+    rows_out: list[dict[str, Any]] = []
+    for board_id, recommendation in report.recommendations.items():
+        board = boards_by_id.get(board_id)
+        observed_rate = (
+            recommendation.observed_saves / recommendation.impressions
+            if recommendation.impressions
+            else None
+        )
+        rows_out.append(
+            {
+                "board_id": board_id,
+                "board_name": board.board_name if board else None,
+                "board_key": board.board_key if board else None,
+                "eligible": recommendation.eligible,
+                "pin_count": recommendation.pin_count,
+                "impressions": recommendation.impressions,
+                "saves": recommendation.observed_saves,
+                "observed_save_rate": observed_rate,
+                "smoothed_save_rate": recommendation.smoothed_save_rate,
+                "explanation": recommendation.explanation,
+            }
+        )
+    rows_out.sort(
+        key=lambda row: (
+            not row["eligible"],
+            -(row["smoothed_save_rate"] or 0.0),
+            row["board_name"] or row["board_id"],
+        )
+    )
+
+    payload = {
+        "window": {"start": start.isoformat(), "end": end.isoformat(), "days": args.days},
+        "optimizer": {
+            "enabled": app.settings.growth_optimizer_enabled,
+            "snapshot_budget": budget,
+            "snapshots_considered": report.snapshot_count,
+            "truncated": truncated,
+            "skipped_malformed": skipped_malformed,
+            "baseline_save_rate": report.baseline_save_rate,
+        },
+        "boards": rows_out,
+    }
+
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+
+    print("=" * 72)
+    print(" PINTEREST ART BOT — GROWTH REPORT")
+    print("=" * 72)
+    print(f" Window:                  {start.isoformat()} → {end.isoformat()} ({args.days}d)")
+    print(f" Optimizer enabled:       {app.settings.growth_optimizer_enabled}")
+    print(f" Snapshots considered:    {report.snapshot_count} (budget {budget})")
+    if report.baseline_save_rate is not None:
+        print(f" Baseline save rate:      {report.baseline_save_rate:.2%}")
+    if truncated:
+        print(
+            f" WARNING: report truncated at GROWTH_SNAPSHOT_BUDGET={budget}; "
+            "raise the budget or shorten --days."
+        )
+    if skipped_malformed:
+        print(f" WARNING: {skipped_malformed} malformed snapshot(s) skipped.")
+    if not rows_out:
+        print()
+        print(" No board-attributed snapshots in this window. Run 'analytics-ingest' first.")
+        return EXIT_OK
+
+    print()
+    print(f" {'Board':<34} {'Pins':>5} {'Impr.':>8} {'Saves':>6} {'Save%':>7} {'Eligible':>9}")
+    print(f" {'-' * 34} {'-' * 5} {'-' * 8} {'-' * 6} {'-' * 7} {'-' * 9}")
+    for row in rows_out:
+        label = row["board_name"] or row["board_id"]
+        rate = row["observed_save_rate"]
+        print(
+            f" {label[:34]:<34} {row['pin_count']:>5} {row['impressions']:>8} "
+            f"{row['saves']:>6} {(f'{rate:.2%}' if rate is not None else '-'):>7} "
+            f"{('yes' if row['eligible'] else 'no'):>9}"
+        )
+    return EXIT_OK
+
+
 def run_ai_usage(app: Application, args: argparse.Namespace) -> int:
     """Report observed token usage with explicit limits and text-only estimate scope."""
     day = args.day.isoformat()
@@ -949,6 +1318,76 @@ async def _state_counts(app: Application) -> dict[str, int]:
     return counts
 
 
+def run_oauth_login(settings: Settings, args: argparse.Namespace) -> int:
+    """Run the local OAuth authorization-code flow and persist tokens to .env."""
+    from pinterest_art_bot.pinterest.oauth import (
+        build_authorize_url,
+        exchange_authorization_code,
+        generate_oauth_state,
+        parse_redirect_uri,
+        persist_oauth_tokens,
+        wait_for_oauth_callback,
+    )
+
+    try:
+        port, path = parse_redirect_uri(settings.pinterest_oauth_redirect_uri)
+        state = generate_oauth_state()
+        auth_url = build_authorize_url(
+            client_id=settings.pinterest_app_id,
+            redirect_uri=settings.pinterest_oauth_redirect_uri,
+            state=state,
+        )
+        print(f"Authorize URL:\n{auth_url}")
+        with contextlib.suppress(Exception):
+            webbrowser.open(auth_url)
+        code = wait_for_oauth_callback(port=port, path=path, expected_state=state)
+        result = asyncio.run(
+            exchange_authorization_code(
+                app_id=settings.pinterest_app_id,
+                app_secret=settings.pinterest_app_secret,
+                code=code,
+                redirect_uri=settings.pinterest_oauth_redirect_uri,
+                timeout_seconds=settings.pinterest_request_timeout_seconds,
+            )
+        )
+        persist_oauth_tokens(args.env_file, result)
+    except PinterestError as e:
+        sys.stderr.write(f"PINTEREST ERROR: {e}\n")
+        return EXIT_ERROR
+
+    print("saved")
+    print(f"scopes: {','.join(result.scopes)}")
+    print(f"expires_at: {result.expires_at_iso}")
+    return EXIT_OK
+
+
+def run_oauth_refresh(settings: Settings, args: argparse.Namespace) -> int:
+    """Refresh the Pinterest OAuth access token and persist it to .env."""
+    from pinterest_art_bot.pinterest.oauth import (
+        persist_oauth_tokens,
+        refresh_access_token,
+    )
+
+    try:
+        result = asyncio.run(
+            refresh_access_token(
+                app_id=settings.pinterest_app_id,
+                app_secret=settings.pinterest_app_secret,
+                refresh_token=settings.pinterest_refresh_token,
+                timeout_seconds=settings.pinterest_request_timeout_seconds,
+            )
+        )
+        persist_oauth_tokens(args.env_file, result)
+    except PinterestError as e:
+        sys.stderr.write(f"PINTEREST ERROR: {e}\n")
+        return EXIT_ERROR
+
+    print("saved")
+    print(f"scopes: {','.join(result.scopes)}")
+    print(f"expires_at: {result.expires_at_iso}")
+    return EXIT_OK
+
+
 # ── Entrypoint ───────────────────────────────────────────────────────
 
 
@@ -970,6 +1409,15 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("CONFIGURATION ERROR: " + "; ".join(messages) + "\n")
         return EXIT_USAGE
     _apply_logging(settings, args)
+
+    # Backup/restore operate on files, not on a live application graph. Dispatch
+    # before build_application so a restore never opens or creates the live DB.
+    if args.command == "state" and args.action in {"backup", "restore"}:
+        return run_state_transfer(settings, args)
+    if args.command == "oauth-login":
+        return run_oauth_login(settings, args)
+    if args.command == "oauth-refresh":
+        return run_oauth_refresh(settings, args)
 
     try:
         app = (
@@ -1010,6 +1458,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_ingest(app, args)
         if args.command == "analytics-ingest":
             return run_analytics_ingest(app, args)
+        if args.command == "growth-report":
+            return run_growth_report(app, args)
         if args.command == "ai-usage":
             return run_ai_usage(app, args)
         if args.command == "boards-sync":

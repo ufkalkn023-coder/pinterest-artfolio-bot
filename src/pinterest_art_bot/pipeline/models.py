@@ -28,7 +28,7 @@ class DiscoveryRequest(BaseModel):
     object_ids: list[str] = Field(default_factory=list)
     public_domain_only: bool = True
     require_image: bool = True
-    offset: int = Field(default=0, ge=0)
+    offset: int | None = Field(default=None, ge=0)
     rotate: bool = Field(
         default=True,
         description=(

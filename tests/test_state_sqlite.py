@@ -296,6 +296,32 @@ class TestDiscoveryCursor:
         assert await memory.get_cursor("x") == 7
 
 
+class TestTextCursor:
+    async def test_round_trip_and_clear(self, tmp_path):
+        path = tmp_path / "state.db"
+        first = SqliteStateRepository(path)
+        assert await first.get_text_cursor("analytics") is None
+        await first.set_text_cursor("analytics", '["2026-10-02T00:00:00+00:00","met:1"]')
+        first.close()
+
+        second = SqliteStateRepository(path)
+        assert await second.get_text_cursor("analytics") == (
+            '["2026-10-02T00:00:00+00:00","met:1"]'
+        )
+        await second.set_text_cursor("analytics", None)
+        assert await second.get_text_cursor("analytics") is None
+        second.close()
+
+    async def test_in_memory_repository_text_cursor(self):
+        from pinterest_art_bot.state.repository import InMemoryStateRepository
+
+        memory = InMemoryStateRepository()
+        await memory.set_text_cursor("x", "value")
+        assert await memory.get_text_cursor("x") == "value"
+        await memory.set_text_cursor("x", None)
+        assert await memory.get_text_cursor("x") is None
+
+
 class TestDryRunPlanListing:
     async def test_plans_are_listed_newest_first(self, repo):
         await repo.record_dry_run_plan("met:1", "run_a", {"artwork_id": "met:1"})
@@ -546,6 +572,70 @@ class TestRetention:
         )
         assert await repo.purge_run_history(0) == 0
         assert len(await repo.list_runs()) == 1
+
+
+class TestMetricRetention:
+    async def _seed(self, repo):
+        old = (datetime.now(UTC) - timedelta(days=400)).isoformat()
+        fresh = datetime.now(UTC).isoformat()
+        await repo.save_metric_snapshot(
+            "old",
+            {
+                "artwork_id": "met:old",
+                "pin_id": "1",
+                "observed_at": old,
+                "interval_start": "2025-01-01",
+                "interval_end": "2025-01-07",
+            },
+        )
+        await repo.save_metric_snapshot(
+            "fresh",
+            {
+                "artwork_id": "met:fresh",
+                "pin_id": "2",
+                "observed_at": fresh,
+                "interval_start": "2026-01-01",
+                "interval_end": "2026-01-07",
+            },
+        )
+
+    async def test_purges_only_old_observations(self, repo):
+        await self._seed(repo)
+        assert await repo.count_metric_snapshots() == 2
+
+        removed = await repo.purge_metric_snapshots(180 * 86400)
+
+        assert removed == 1
+        assert await repo.count_metric_snapshots() == 1
+        remaining = await repo.metric_snapshots("met:fresh")
+        assert len(remaining) == 1
+        assert await repo.metric_snapshots("met:old") == []
+
+    async def test_zero_retention_disables_purging(self, repo):
+        await self._seed(repo)
+        assert await repo.purge_metric_snapshots(0) == 0
+        assert await repo.count_metric_snapshots() == 2
+
+    async def test_malformed_observation_is_never_deleted(self, repo):
+        await repo.save_metric_snapshot(
+            "broken",
+            {"artwork_id": "met:broken", "observed_at": "not-a-date"},
+        )
+        assert await repo.purge_metric_snapshots(1) == 0
+        assert await repo.count_metric_snapshots() == 1
+
+    async def test_in_memory_repository_purges(self):
+        from pinterest_art_bot.state.repository import InMemoryStateRepository
+
+        memory = InMemoryStateRepository()
+        old = (datetime.now(UTC) - timedelta(days=400)).isoformat()
+        await memory.save_metric_snapshot("old", {"artwork_id": "a", "observed_at": old})
+        await memory.save_metric_snapshot(
+            "new", {"artwork_id": "b", "observed_at": datetime.now(UTC).isoformat()}
+        )
+        assert await memory.count_metric_snapshots() == 2
+        assert await memory.purge_metric_snapshots(180 * 86400) == 1
+        assert await memory.count_metric_snapshots() == 1
 
 
 class TestRejectedFingerprintRetention:

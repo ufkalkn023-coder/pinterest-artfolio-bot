@@ -180,12 +180,19 @@ class AmbiguousWriteReconciler:
             return await self._require_manual_review(record, incomplete_reason)
 
         # Pinterest may rehost or transform the source image. A failed image URL
-        # comparison cannot establish absence; a recorded source link is needed.
-        if not record.link:
-            return await self._require_manual_review(
-                record,
-                "No recorded source link is available. Image URL comparisons cannot prove absence.",
-            )
+        # comparison cannot establish absence; a per-artwork marker is needed.
+        if not _per_artwork_identity(record):
+            if record.link:
+                reason = (
+                    "Recorded link is a shared destination URL; "
+                    "no per-artwork marker can prove absence."
+                )
+            else:
+                reason = (
+                    "No recorded source link is available. "
+                    "Image URL comparisons cannot prove absence."
+                )
+            return await self._require_manual_review(record, reason)
 
         return await self._mark_reconciled(
             record,
@@ -259,13 +266,38 @@ class AmbiguousWriteReconciler:
     @staticmethod
     def _has_board_and_link(record: PublicationRecord) -> bool:
         board_target = record.board_target
-        has_identity = bool(record.link) or bool(record.image_url_used)
+        has_identity = bool(_per_artwork_identity(record)) or bool(record.image_url_used)
         return bool(board_target and board_target.board_id and has_identity)
+
+
+def _per_artwork_identity(record: PublicationRecord) -> str | None:
+    """Return the per-artwork URL marker, or None if only a shared link exists.
+
+    A record with ``source_url`` set uses it as its identity; a legacy record
+    (``source_url is None``) falls back to ``link``. A non-``None`` empty
+    ``source_url`` means no museum URL was available, so ``link`` may be a
+    shared destination URL and cannot prove absence.
+    """
+    if record.source_url is not None:
+        stripped = record.source_url.strip()
+        return stripped or None
+    if record.link and record.link.strip():
+        return record.link.strip()
+    return None
 
 
 def _pin_matches(record: PublicationRecord, pin: PinterestPin) -> bool:
     """Whether a remote Pin corresponds to our attempted write."""
-    if _same_value(record.link, pin.link):
+    source_url = record.source_url.strip() if record.source_url else ""
+    if source_url and pin.description and source_url in pin.description:
+        return True
+    if record.source_url is None and _same_value(record.link, pin.link):
+        return True
+    if (
+        record.source_url is not None
+        and _same_value(record.link, record.source_url)
+        and _same_value(record.link, pin.link)
+    ):
         return True
     return _same_value(record.image_url_used, pin.media_url)
 

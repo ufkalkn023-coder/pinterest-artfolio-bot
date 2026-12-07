@@ -256,3 +256,30 @@ def get_all_aliases(movement: ArtMovement) -> list[str]:
 def get_alias_count() -> int:
     """Total number of registered aliases."""
     return len(_MOVEMENT_ALIASES)
+
+
+# ── Curatorial department → movement (creation-year gated) ─────────
+# Only unambiguous period/region departments are listed here. Generic
+# departments (e.g. "European Painting and Sculpture") are never included.
+# Each entry maps lowercase department name -> (movement, max_year_exclusive).
+_DEPARTMENT_MOVEMENTS: dict[str, tuple[ArtMovement, int]] = {
+    "medieval art": (ArtMovement.MEDIEVAL, 1400),
+    "the cloisters": (ArtMovement.MEDIEVAL, 1400),
+    "egyptian art": (ArtMovement.ANCIENT, 500),
+    "greek and roman art": (ArtMovement.ANCIENT, 500),
+    "ancient near eastern art": (ArtMovement.ANCIENT, 500),
+    "egyptian and ancient near eastern art": (ArtMovement.ANCIENT, 500),
+}
+
+
+def normalize_department(department: str | None, year_start: int | None) -> ArtMovement | None:
+    """Map a curatorial department to a movement when ``year_start`` fits its window."""
+    if not department or year_start is None:
+        return None
+    entry = _DEPARTMENT_MOVEMENTS.get(department.strip().casefold())
+    if entry is None:
+        return None
+    movement, max_year_exclusive = entry
+    if year_start >= max_year_exclusive:
+        return None
+    return movement

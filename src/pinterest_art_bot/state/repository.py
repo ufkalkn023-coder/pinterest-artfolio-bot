@@ -199,6 +199,14 @@ class StateRepository(Protocol):
         """Persist a discovery cursor so successive runs explore new ground."""
         ...
 
+    async def get_text_cursor(self, name: str) -> str | None:
+        """Read a persisted opaque cursor (e.g. analytics continuation position)."""
+        ...
+
+    async def set_text_cursor(self, name: str, value: str | None) -> None:
+        """Persist or clear an opaque cursor."""
+        ...
+
     async def get_ai_analysis(self, key: str) -> dict[str, Any] | None: ...
     async def save_ai_analysis(self, key: str, data: dict[str, Any]) -> None: ...
     async def reserve_ai_budget(
@@ -224,6 +232,13 @@ class StateRepository(Protocol):
     async def recent_metric_snapshots(
         self, start: date, end: date, *, limit: int
     ) -> list[dict[str, Any]]: ...
+    async def count_metric_snapshots(self) -> int:
+        """Count stored analytics snapshots without loading them."""
+        ...
+
+    async def purge_metric_snapshots(self, retention_seconds: int) -> int:
+        """Delete analytics snapshots observed before the retention window."""
+        ...
 
     async def reserve_pin_attempt(
         self, now: datetime, daily_limit: int, min_spacing_seconds: int
@@ -244,6 +259,7 @@ class InMemoryStateRepository:
         self._perceptual_hashes: dict[str, str] = {}  # perceptual_hash → artwork_id
         self._dry_run_plans: dict[str, dict[str, Any]] = {}
         self._cursors: dict[str, int] = {}
+        self._text_cursors: dict[str, str] = {}
         self._work_identities: dict[str, tuple[str, WorkIdentity]] = {}  # key → (id, identity)
         self._pin_attempts: dict[str, int] = {}
         self._pin_attempt_days_initialized: set[str] = set()
@@ -452,6 +468,15 @@ class InMemoryStateRepository:
     async def set_cursor(self, name: str, value: int) -> None:
         self._cursors[name] = value
 
+    async def get_text_cursor(self, name: str) -> str | None:
+        return self._text_cursors.get(name)
+
+    async def set_text_cursor(self, name: str, value: str | None) -> None:
+        if value is None:
+            self._text_cursors.pop(name, None)
+        else:
+            self._text_cursors[name] = value
+
     async def get_ai_analysis(self, key: str) -> dict[str, Any] | None:
         return self._ai_cache.get(key)
 
@@ -533,6 +558,31 @@ class InMemoryStateRepository:
         return sorted(
             rows, key=lambda row: (row.get("observed_at", ""), row["artwork_id"]), reverse=True
         )[:limit]
+
+    async def count_metric_snapshots(self) -> int:
+        return len(self._metrics)
+
+    async def purge_metric_snapshots(self, retention_seconds: int) -> int:
+        if retention_seconds <= 0:
+            return 0
+        cutoff = datetime.now(UTC) - timedelta(seconds=retention_seconds)
+        stale: list[str] = []
+        for key, row in self._metrics.items():
+            observed = row.get("observed_at")
+            if not isinstance(observed, str):
+                continue
+            try:
+                parsed = datetime.fromisoformat(observed)
+            except ValueError:
+                # Malformed evidence is never silently deleted.
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            if parsed < cutoff:
+                stale.append(key)
+        for key in stale:
+            del self._metrics[key]
+        return len(stale)
 
     async def reserve_pin_attempt(
         self, now: datetime, daily_limit: int, min_spacing_seconds: int

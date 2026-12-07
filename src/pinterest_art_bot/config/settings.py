@@ -14,11 +14,13 @@ Critical invariants:
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from pinterest_art_bot.domain.rights import (
@@ -81,6 +83,29 @@ class Settings(BaseSettings):
         repr=False,
         description="Pinterest OAuth access token. Empty = not configured.",
     )
+    pinterest_app_id: str = Field(
+        default="",
+        repr=False,
+        description="Pinterest OAuth app ID.",
+    )
+    pinterest_app_secret: str = Field(
+        default="",
+        repr=False,
+        description="Pinterest OAuth app secret.",
+    )
+    pinterest_refresh_token: str = Field(
+        default="",
+        repr=False,
+        description="Pinterest OAuth refresh token.",
+    )
+    pinterest_access_token_expires_at: datetime | None = Field(
+        default=None,
+        description="Optional ISO-8601 UTC expiry timestamp for PINTEREST_ACCESS_TOKEN.",
+    )
+    pinterest_oauth_redirect_uri: str = Field(
+        default="http://localhost:3000/callback",
+        description="OAuth redirect URI for local authorization-code login.",
+    )
     pinterest_environment: Literal["production", "sandbox"] = "production"
     pinterest_sandbox_access_token: str = Field(default="", repr=False)
     sandbox_pin_writes_enabled: bool = False
@@ -126,6 +151,13 @@ class Settings(BaseSettings):
 
     # ── Autonomous AI curation (independent of publishing) ───────────
     ai_curation_enabled: bool = False
+    publish_without_ai_review: bool = Field(
+        default=False,
+        description=(
+            "Explicit opt-in to allow publishing when AI_CURATION_ENABLED=false "
+            "using a stricter text-only safety screen instead of AI visual review."
+        ),
+    )
     ai_base_url: str = "https://api.openai.com/v1"
     ai_api_key: str = Field(default="", repr=False)
     ai_model: str = "gpt-6-luna"
@@ -299,6 +331,14 @@ class Settings(BaseSettings):
             "that can never publish (default: 180 days)."
         ),
     )
+    state_metric_retention_seconds: int = Field(
+        default=15552000,
+        ge=0,
+        description=(
+            "Analytics snapshots observed longer ago than this are purged (default: 180 days). "
+            "0 disables analytics purging."
+        ),
+    )
     scheduler_lock_path: str = Field(
         default="data/scheduler.lock",
         description="Lock file preventing two schedulers from running at once.",
@@ -349,6 +389,57 @@ class Settings(BaseSettings):
             "Env format is a JSON array of strings."
         ),
     )
+    pinterest_pin_destination_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional custom destination URL (https) used as every Pin's link instead "
+            "of the museum object URL."
+        ),
+    )
+    pinterest_pin_call_to_action: str = Field(
+        default="",
+        description=(
+            "Optional call-to-action text appended as its own block to every Pin description."
+        ),
+    )
+
+    @field_validator("pinterest_access_token_expires_at", mode="before")
+    @classmethod
+    def _validate_access_token_expires_at(cls, value: object) -> datetime | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return None
+            parsed = datetime.fromisoformat(stripped)
+        elif isinstance(value, datetime):
+            parsed = value
+        else:
+            raise ValueError("PINTEREST_ACCESS_TOKEN_EXPIRES_AT must be an ISO-8601 timestamp")
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+
+    @field_validator("pinterest_pin_destination_url")
+    @classmethod
+    def _validate_pin_destination_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = urlsplit(stripped)
+        except ValueError as exc:
+            raise ValueError(
+                "PINTEREST_PIN_DESTINATION_URL must be an absolute https URL with a host"
+            ) from exc
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise ValueError(
+                "PINTEREST_PIN_DESTINATION_URL must be an absolute https URL with a host"
+            )
+        return stripped
 
     # ── Scheduler ───────────────────────────────────────────────────
     scheduler_interval_seconds: int = Field(
@@ -360,6 +451,25 @@ class Settings(BaseSettings):
         default=0,
         ge=0,
         description="Stop after N iterations. 0 = run until interrupted.",
+    )
+    analytics_ingest_enabled: bool = Field(
+        default=False,
+        description=(
+            "Allow the scheduler to refresh Pin analytics. Off by default because each "
+            "refresh costs one Pinterest read per published Pin."
+        ),
+    )
+    analytics_ingest_window_days: int = Field(
+        default=7,
+        ge=1,
+        le=90,
+        description="Rolling analytics window, in days, used by scheduled ingestion.",
+    )
+    analytics_record_budget: int = Field(
+        default=100,
+        ge=1,
+        le=500,
+        description="Maximum publication records refreshed per scheduled analytics pass.",
     )
 
     # ── Logging ─────────────────────────────────────────────────────

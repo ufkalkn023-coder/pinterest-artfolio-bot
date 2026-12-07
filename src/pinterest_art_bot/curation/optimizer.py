@@ -55,6 +55,21 @@ class GrowthOptimization:
     exploration_opportunity: bool
 
 
+@dataclass(frozen=True)
+class BoardPerformanceReport:
+    """Board-level engagement summary for operators, independent of candidates.
+
+    ``snapshot_count`` records the number of non-overlapping, recent,
+    board-attributed snapshots with metrics included in the aggregation.
+    """
+
+    as_of: date
+    policy: GrowthOptimizationPolicy
+    snapshot_count: int
+    baseline_save_rate: float | None
+    recommendations: dict[str, BoardGrowthRecommendation]
+
+
 def _non_overlapping_recent(
     snapshots: list[PinMetricSnapshot], as_of: date, recency_days: int
 ) -> list[PinMetricSnapshot]:
@@ -89,6 +104,73 @@ def _non_overlapping_recent(
     return accepted
 
 
+def _recommendations(
+    recent: list[PinMetricSnapshot], policy: GrowthOptimizationPolicy
+) -> tuple[dict[str, BoardGrowthRecommendation], float | None]:
+    """Aggregate non-overlapping recent snapshots into per-board recommendations."""
+    board_rows: dict[str, list[PinMetricSnapshot]] = defaultdict(list)
+    for item in recent:
+        if item.board_id is not None:
+            board_rows[item.board_id].append(item)
+
+    all_impressions = sum(item.impressions or 0 for item in recent)
+    all_saves = sum(item.saves or 0 for item in recent)
+    baseline = all_saves / all_impressions if all_impressions else None
+    recommendations: dict[str, BoardGrowthRecommendation] = {}
+    for board_id, rows in sorted(board_rows.items()):
+        impressions = sum(item.impressions or 0 for item in rows)
+        saves = sum(item.saves or 0 for item in rows)
+        pin_count = len({item.pin_id for item in rows})
+        enough_data = (
+            baseline is not None
+            and pin_count >= policy.minimum_pins
+            and impressions >= policy.minimum_impressions
+        )
+        smoothed = (
+            (saves + baseline * policy.smoothing_impressions)
+            / (impressions + policy.smoothing_impressions)
+            if enough_data and baseline is not None
+            else None
+        )
+        explanation = (
+            f"Eligible: {pin_count} Pins and {impressions} impressions; "
+            f"smoothed save rate {smoothed:.4f} against baseline {baseline:.4f}."
+            if smoothed is not None and baseline is not None
+            else f"Insufficient sample: {pin_count}/{policy.minimum_pins} Pins, "
+            f"{impressions}/{policy.minimum_impressions} impressions."
+        )
+        recommendations[board_id] = BoardGrowthRecommendation(
+            board_id=board_id,
+            eligible=enough_data,
+            pin_count=pin_count,
+            impressions=impressions,
+            observed_saves=saves,
+            smoothed_save_rate=smoothed,
+            baseline_save_rate=baseline,
+            explanation=explanation,
+        )
+    return recommendations, baseline
+
+
+def board_performance(
+    snapshots: list[PinMetricSnapshot],
+    *,
+    as_of: date,
+    policy: GrowthOptimizationPolicy | None = None,
+) -> BoardPerformanceReport:
+    """Summarize board engagement without requiring planning candidates."""
+    effective = policy or GrowthOptimizationPolicy()
+    recent = _non_overlapping_recent(snapshots, as_of, effective.recency_days)
+    recommendations, baseline = _recommendations(recent, effective)
+    return BoardPerformanceReport(
+        as_of=as_of,
+        policy=effective,
+        snapshot_count=len(recent),
+        baseline_save_rate=baseline,
+        recommendations=recommendations,
+    )
+
+
 class GrowthOptimizer:
     """Recommend proven board trends while keeping sparse history neutral."""
 
@@ -113,47 +195,7 @@ class GrowthOptimizer:
             (allocation_index + 1) * self.policy.exploration_fraction
         ) > floor(allocation_index * self.policy.exploration_fraction)
         recent = _non_overlapping_recent(snapshots, as_of, self.policy.recency_days)
-        board_rows: dict[str, list[PinMetricSnapshot]] = defaultdict(list)
-        for item in recent:
-            if item.board_id is not None:
-                board_rows[item.board_id].append(item)
-
-        all_impressions = sum(item.impressions or 0 for item in recent)
-        all_saves = sum(item.saves or 0 for item in recent)
-        baseline = all_saves / all_impressions if all_impressions else None
-        recommendations: dict[str, BoardGrowthRecommendation] = {}
-        for board_id, rows in sorted(board_rows.items()):
-            impressions = sum(item.impressions or 0 for item in rows)
-            saves = sum(item.saves or 0 for item in rows)
-            pin_count = len({item.pin_id for item in rows})
-            enough_data = (
-                baseline is not None
-                and pin_count >= self.policy.minimum_pins
-                and impressions >= self.policy.minimum_impressions
-            )
-            smoothed = (
-                (saves + baseline * self.policy.smoothing_impressions)
-                / (impressions + self.policy.smoothing_impressions)
-                if enough_data and baseline is not None
-                else None
-            )
-            explanation = (
-                f"Eligible: {pin_count} Pins and {impressions} impressions; "
-                f"smoothed save rate {smoothed:.4f} against baseline {baseline:.4f}."
-                if smoothed is not None and baseline is not None
-                else f"Insufficient sample: {pin_count}/{self.policy.minimum_pins} Pins, "
-                f"{impressions}/{self.policy.minimum_impressions} impressions."
-            )
-            recommendations[board_id] = BoardGrowthRecommendation(
-                board_id=board_id,
-                eligible=enough_data,
-                pin_count=pin_count,
-                impressions=impressions,
-                observed_saves=saves,
-                smoothed_save_rate=smoothed,
-                baseline_save_rate=baseline,
-                explanation=explanation,
-            )
+        recommendations, baseline = _recommendations(recent, self.policy)
 
         candidate_boards = {candidate.plan.board_id or "" for candidate in candidates}
         under_sampled = [

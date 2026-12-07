@@ -203,6 +203,129 @@ class TestPublishSuccess:
         assert record.image_sha256
         assert record.link == "https://www.artic.edu/artworks/101"
 
+    async def test_record_link_matches_create_pin_request_when_destination_url_configured(self):
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest, CreatePinRequest
+        from pinterest_art_bot.pipeline.pin_composer import PinComposer
+
+        dest_url = "https://www.instagram.com/example_account/"
+        settings = publish_settings(pinterest_pin_destination_url=dest_url)
+        client = StubPinterestClient()
+        captured_requests: list[CreatePinRequest] = []
+        original_create_pin = client.create_pin
+
+        async def recording_create_pin(request: CreatePinRequest):
+            captured_requests.append(request)
+            return await original_create_pin(request)
+
+        client.create_pin = recording_create_pin  # type: ignore[method-assign]
+        await client.create_board(CreateBoardRequest(name="Impressionism"))
+
+        repo = InMemoryStateRepository()
+        runner = PipelineRunner(
+            providers={"artic": FakeMuseumProvider([monet()])},
+            state_repo=repo,
+            pinterest_client=SafePinterestClient(client, settings),
+            settings=settings,
+            analysis_service=safe_analysis_service(settings, repo),
+            pin_composer=PinComposer(destination_url=dest_url),
+        )
+
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert summary.published == 1
+        assert len(captured_requests) == 1
+        assert captured_requests[0].link == dest_url
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.link == captured_requests[0].link
+        assert record.source_url == "https://www.artic.edu/artworks/101"
+
+    async def test_short_disclosure_fallback_clears_source_url_and_prevents_false_reconcile(self):
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+        from pinterest_art_bot.pinterest.reconciliation import (
+            AmbiguousWriteReconciler,
+            ReconciliationOutcome,
+        )
+        from pinterest_art_bot.pipeline.pin_composer import PinComposer
+
+        dest_url = "https://www.instagram.com/example_account/"
+        settings = publish_settings(
+            pinterest_pin_destination_url=dest_url,
+            ai_curation_enabled=False,
+            publish_without_ai_review=True,
+        )
+        client = StubPinterestClient()
+        await client.create_board(CreateBoardRequest(name="Impressionism"))
+        client.set_ambiguous_mode(True)
+
+        repo = InMemoryStateRepository()
+        runner = PipelineRunner(
+            providers={"artic": FakeMuseumProvider([monet()])},
+            state_repo=repo,
+            pinterest_client=SafePinterestClient(client, settings),
+            settings=settings,
+            # Short enough to drop the source URL (disclosure_short), long enough for licence.
+            pin_composer=PinComposer(destination_url=dest_url, description_max_length=80),
+        )
+
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert summary.publish_ambiguous == 1
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.state == PublicationState.AMBIGUOUS
+        assert record.link == dest_url
+        assert record.source_url == ""
+
+        client.set_ambiguous_mode(False)
+        rec_summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+        assert rec_summary.manual_review_required == 1
+        assert rec_summary.reconciled == 0
+        assert rec_summary.results[0].outcome == ReconciliationOutcome.MANUAL_REVIEW_REQUIRED
+        after = await repo.get_record("artic:101")
+        assert after is not None
+        assert after.state == PublicationState.AMBIGUOUS
+
+    async def test_no_destination_url_keeps_source_url_and_allows_absence_proof(self):
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+        from pinterest_art_bot.pinterest.reconciliation import (
+            AmbiguousWriteReconciler,
+            ReconciliationOutcome,
+        )
+
+        settings = publish_settings()
+        client = StubPinterestClient()
+        await client.create_board(CreateBoardRequest(name="Impressionism"))
+        client.set_ambiguous_mode(True)
+
+        repo = InMemoryStateRepository()
+        runner = build_runner(settings, [monet()], client, repo)
+
+        summary = await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, publish=True),
+            http_client=image_client(),
+        )
+
+        assert summary.publish_ambiguous == 1
+        record = await repo.get_record("artic:101")
+        assert record is not None
+        assert record.link == "https://www.artic.edu/artworks/101"
+        assert record.source_url == "https://www.artic.edu/artworks/101"
+
+        client.set_ambiguous_mode(False)
+        rec_summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+        assert rec_summary.reconciled == 1
+        assert rec_summary.results[0].outcome == ReconciliationOutcome.RECONCILED
+        after = await repo.get_record("artic:101")
+        assert after is not None
+        assert after.state == PublicationState.RECONCILED
+
     async def test_second_run_is_deduplicated(self):
         settings = publish_settings()
         client = StubPinterestClient()
@@ -467,6 +590,45 @@ class TestNearDuplicateDetection:
         )
         assert second.published == 1
 
+    async def test_non_ai_publish_mode_screens_dry_run_and_publishes_safe_art(self):
+        settings = publish_settings(
+            ai_curation_enabled=False,
+            publish_without_ai_review=True,
+        )
+        repo = InMemoryStateRepository()
+        client = StubPinterestClient()
+        from pinterest_art_bot.pinterest.models import CreateBoardRequest
+
+        await client.create_board(CreateBoardRequest(name="Impressionism"))
+
+        venus = monet(
+            identity=ArtworkIdentity(source="artic", source_object_id="801"),
+            title="The Birth of Venus",
+        )
+        safe = monet(
+            identity=ArtworkIdentity(source="artic", source_object_id="802"),
+            title="Water Lilies",
+        )
+
+        dry_runner = build_runner(settings, [venus, safe], client, repo)
+        dry_summary = await dry_runner.run(
+            DiscoveryRequest(museum="artic", limit=2, publish=False),
+            http_client=image_client(),
+        )
+        assert dry_summary.ai_skipped == 1
+        assert dry_summary.items[0].decision == PipelineDecision.AI_SKIPPED
+        assert "venus" in dry_summary.items[0].reason
+        assert dry_summary.items[1].decision == PipelineDecision.READY
+
+        pub_runner = build_runner(settings, [venus, safe], client, repo)
+        pub_summary = await pub_runner.run(
+            DiscoveryRequest(museum="artic", limit=2, publish=True),
+            http_client=image_client(),
+        )
+        assert pub_summary.ai_skipped == 1
+        assert "venus" in pub_summary.items[0].reason
+        assert pub_summary.published == 1
+
 
 class TestDiscoveryModes:
     async def test_object_id_mode(self):
@@ -554,6 +716,32 @@ class TestDiscoveryCursor:
             http_client=image_client(),
         )
         assert provider.discover_calls[0]["offset"] == 42
+
+    async def test_explicit_zero_offset_wins_over_cursor(self):
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        await repo.set_cursor("discovery:artic", 500)
+        provider = FakeMuseumProvider([monet()])
+        runner = PipelineRunner(providers={"artic": provider}, state_repo=repo, settings=settings)
+
+        await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, offset=0, publish=False),
+            http_client=image_client(),
+        )
+        assert provider.discover_calls[0]["offset"] == 0
+
+    async def test_none_offset_with_rotate_uses_cursor(self):
+        settings = publish_settings()
+        repo = InMemoryStateRepository()
+        await repo.set_cursor("discovery:artic", 500)
+        provider = FakeMuseumProvider([monet()])
+        runner = PipelineRunner(providers={"artic": provider}, state_repo=repo, settings=settings)
+
+        await runner.run(
+            DiscoveryRequest(museum="artic", limit=1, offset=None, rotate=True, publish=False),
+            http_client=image_client(),
+        )
+        assert provider.discover_calls[0]["offset"] == 500
 
     async def test_rotation_can_be_disabled(self):
         settings = publish_settings()

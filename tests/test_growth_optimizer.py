@@ -3,7 +3,11 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from pinterest_art_bot.analytics.models import PinMetricSnapshot
-from pinterest_art_bot.curation.optimizer import GrowthOptimizationPolicy, GrowthOptimizer
+from pinterest_art_bot.curation.optimizer import (
+    GrowthOptimizationPolicy,
+    GrowthOptimizer,
+    board_performance,
+)
 from pinterest_art_bot.curation.planning import RankedCandidate
 from pinterest_art_bot.pipeline.models import DryRunPlan
 
@@ -185,3 +189,45 @@ def test_exploration_fraction_does_not_dampen_normal_engagement_adjustment() -> 
         full_exploitation.ranked[0].adjustment
     )
     assert with_exploration.ranked[0].exploration is False
+
+
+def test_board_performance_aggregates_without_candidates() -> None:
+    history = [
+        snapshot("1", "board-a", 600, 30),
+        snapshot("2", "board-a", 700, 40),
+        snapshot("3", "board-a", 800, 50),
+        snapshot("4", "board-b", 100, 10),
+    ]
+    policy = GrowthOptimizationPolicy(minimum_pins=3, minimum_impressions=500)
+
+    report = board_performance(history, as_of=date(2026, 10, 2), policy=policy)
+
+    assert report.snapshot_count == 4
+    assert report.baseline_save_rate == pytest.approx(130 / 2200)
+    board_a = report.recommendations["board-a"]
+    assert board_a.eligible is True
+    assert board_a.pin_count == 3
+    assert board_a.impressions == 2100
+    assert board_a.observed_saves == 120
+    assert board_a.smoothed_save_rate is not None
+    board_b = report.recommendations["board-b"]
+    assert board_b.eligible is False
+    assert board_b.smoothed_save_rate is None
+
+
+def test_board_performance_ignores_untracked_and_overlapping_history() -> None:
+    first = snapshot("1", "board-a", 600, 30)
+    overlapping = first.model_copy(update={"observed_at": first.observed_at + timedelta(hours=1)})
+    untracked = snapshot("2", "", 100, 5).model_copy(update={"board_id": None})
+
+    report = board_performance(
+        [first, overlapping, untracked],
+        as_of=date(2026, 10, 2),
+        policy=GrowthOptimizationPolicy(minimum_pins=1, minimum_impressions=1),
+    )
+
+    assert report.snapshot_count == 1
+    assert list(report.recommendations) == ["board-a"]
+    assert report.recommendations["board-a"].pin_count == 1
+    assert report.recommendations["board-a"].impressions == 600
+    assert report.recommendations["board-a"].observed_saves == 30

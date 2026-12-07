@@ -129,7 +129,11 @@ def build_application(
         analysis_service = AnalysisService(
             provider, state_repo, config, boards_config, budget_ledger=ai_budget_ledger
         )
-    if config.can_publish and not config.ai_curation_enabled:
+    if (
+        config.can_publish
+        and not config.ai_curation_enabled
+        and not config.publish_without_ai_review
+    ):
         raise ValueError(
             "Autonomous publishing requires AI_CURATION_ENABLED and visual safety analysis"
         )
@@ -162,6 +166,8 @@ def build_application(
             Path(templates_path) if Path(templates_path).exists() else None
         ),
         extra_keywords=list(config.pin_extra_keywords),
+        destination_url=config.pinterest_pin_destination_url,
+        call_to_action=config.pinterest_pin_call_to_action,
     )
     rights_evaluator = RightsEvaluator(
         enforce_strict=config.rights_enforce_strict,

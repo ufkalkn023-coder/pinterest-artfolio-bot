@@ -66,6 +66,7 @@ from pinterest_art_bot.media.preparation import ImagePreparer, MediaMode
 from pinterest_art_bot.media.validation import MediaValidator
 from pinterest_art_bot.museums.base import MuseumProvider, SearchQuery
 from pinterest_art_bot.museums.factory import build_registry
+from pinterest_art_bot.museums.http import MuseumHttpError
 from pinterest_art_bot.museums.registry import MuseumRegistry
 from pinterest_art_bot.pinterest.boards_sync import normalize_board_name
 from pinterest_art_bot.pinterest.client import PinterestClient
@@ -88,6 +89,20 @@ from pinterest_art_bot.state.factory import create_state_repository
 from pinterest_art_bot.state.repository import StateRepository
 
 logger = structlog.get_logger()
+
+
+class PipelineDiscoveryError(RuntimeError):
+    """A museum source failed before any candidate was processed.
+
+    Discovery happens before rights, media, reservations or writes, so trying a
+    different source is safe. Mid-run failures are not wrapped: only the
+    discovery phase is retryable across sources.
+    """
+
+    def __init__(self, museum: str, error: BaseException) -> None:
+        super().__init__(f"Discovery failed for '{museum}': {error}")
+        self.museum = museum
+        self.cause = error
 
 
 @dataclass(frozen=True)
@@ -265,10 +280,11 @@ class PipelineRunner:
         # Successive runs must explore new ground: start where the last run stopped
         # unless the caller pinned an explicit offset.
         cursor_name = f"discovery:{request.museum}"
-        resume_from = request.offset
-        if not request.offset and request.rotate:
+        if request.offset is None and request.rotate:
             cursor_value = await self.state_repo.get_cursor(cursor_name)
             resume_from = int(cursor_value or 0)
+        else:
+            resume_from = request.offset or 0
 
         try:
             discovery = await self._fetch_candidates(provider, request, offset=resume_from)
@@ -281,6 +297,8 @@ class PipelineRunner:
                 started_at,
                 error=str(e),
             )
+            if isinstance(e, (MuseumHttpError, httpx.HTTPError)):
+                raise PipelineDiscoveryError(request.museum, e) from e
             raise
 
         candidates = discovery.artworks
@@ -841,6 +859,9 @@ class PipelineRunner:
             removed["old_runs"] = await repo.purge_run_history(
                 self.settings.state_run_retention_seconds
             )
+            removed["old_metric_snapshots"] = await repo.purge_metric_snapshots(
+                self.settings.state_metric_retention_seconds
+            )
             if publish:
                 removed["rejected_fingerprints"] = await repo.purge_rejected_fingerprints(
                     self.settings.state_fingerprint_retention_seconds
@@ -1026,14 +1047,23 @@ class PipelineRunner:
             # ── Gate 4: Movement Classification ──────────────────────────
             classification = self.classifier.classify(artwork)
             analysis: ArtworkAnalysis | None = None
-            if self.settings.ai_curation_enabled or publish or self.analysis_service is not None:
-                if source_safety_risk(artwork):
+            non_ai_publish_mode = (
+                self.settings.publish_without_ai_review and not self.settings.ai_curation_enabled
+            )
+            if (
+                self.settings.ai_curation_enabled
+                or publish
+                or self.analysis_service is not None
+                or non_ai_publish_mode
+            ):
+                risk = source_safety_risk(artwork, strict=non_ai_publish_mode)
+                if risk:
                     summary.ai_skipped += 1
                     return PipelineItemResult(
                         canonical_id=canonical_id,
                         title=title,
                         decision=PipelineDecision.AI_SKIPPED,
-                        reason="source_content_risk; skipped",
+                        reason=f"{risk}; skipped",
                     )
                 conflict = classification_conflict(artwork, classification.primary_movement)
                 if conflict or classification.confidence_level in {
@@ -1050,54 +1080,58 @@ class PipelineRunner:
                         or "Classification uncertain; skipped",
                     )
                 if self.analysis_service is None:
-                    summary.ai_skipped += 1
-                    return PipelineItemResult(
-                        canonical_id=canonical_id,
-                        title=title,
-                        decision=PipelineDecision.AI_SKIPPED,
-                        reason="AI visual provider not configured; skipped",
+                    if not non_ai_publish_mode:
+                        summary.ai_skipped += 1
+                        return PipelineItemResult(
+                            canonical_id=canonical_id,
+                            title=title,
+                            decision=PipelineDecision.AI_SKIPPED,
+                            reason="AI visual provider not configured; skipped",
+                        )
+                else:
+                    ai_request = AnalysisRequest.from_artwork(
+                        artwork,
+                        image_sha256=image_sha256,
+                        image_bytes=media_result.data or b"",
+                        content_type=media_result.content_type or "",
                     )
-                ai_request = AnalysisRequest.from_artwork(
-                    artwork,
-                    image_sha256=image_sha256,
-                    image_bytes=media_result.data or b"",
-                    content_type=media_result.content_type or "",
-                )
-                ai_request = ai_request.model_copy(
-                    update={
-                        "board_movements": {
-                            board.board_key: [m.value for m in board.movements]
-                            for board in self.boards_config.boards
-                            if board.enabled
+                    ai_request = ai_request.model_copy(
+                        update={
+                            "board_movements": {
+                                board.board_key: [m.value for m in board.movements]
+                                for board in self.boards_config.boards
+                                if board.enabled
+                            }
                         }
-                    }
-                )
-                try:
-                    analysis = await self.analysis_service.analyze(ai_request)
-                except AnalysisSkippedError as error:
-                    summary.ai_skipped += 1
-                    return PipelineItemResult(
-                        canonical_id=canonical_id,
-                        title=title,
-                        decision=PipelineDecision.AI_SKIPPED,
-                        reason=str(error),
                     )
-                classification = MovementClassification(
-                    primary_movement=analysis.movement,
-                    confidence=analysis.confidence,
-                    confidence_level=ConfidenceLevel.HIGH,
-                    evidence=[
-                        *classification.evidence,
-                        ClassificationEvidence(
-                            evidence_type=EvidenceType.LLM_CLASSIFICATION,
-                            raw_value=",".join(field.value for field in analysis.evidence_fields),
-                            normalized_to=analysis.movement,
-                            weight=analysis.confidence,
-                            note=analysis.reason,
-                        ),
-                    ],
-                    reason=analysis.reason,
-                )
+                    try:
+                        analysis = await self.analysis_service.analyze(ai_request)
+                    except AnalysisSkippedError as error:
+                        summary.ai_skipped += 1
+                        return PipelineItemResult(
+                            canonical_id=canonical_id,
+                            title=title,
+                            decision=PipelineDecision.AI_SKIPPED,
+                            reason=str(error),
+                        )
+                    classification = MovementClassification(
+                        primary_movement=analysis.movement,
+                        confidence=analysis.confidence,
+                        confidence_level=ConfidenceLevel.HIGH,
+                        evidence=[
+                            *classification.evidence,
+                            ClassificationEvidence(
+                                evidence_type=EvidenceType.LLM_CLASSIFICATION,
+                                raw_value=",".join(
+                                    field.value for field in analysis.evidence_fields
+                                ),
+                                normalized_to=analysis.movement,
+                                weight=analysis.confidence,
+                                note=analysis.reason,
+                            ),
+                        ],
+                        reason=analysis.reason,
+                    )
 
             movement_name = classification.primary_movement.value
             confidence = classification.confidence

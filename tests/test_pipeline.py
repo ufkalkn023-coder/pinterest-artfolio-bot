@@ -5,11 +5,12 @@ import pytest
 from pinterest_art_bot.domain.artwork import Artwork, ArtworkIdentity, ImageInfo
 from pinterest_art_bot.domain.movement import ArtMovement, ConfidenceLevel
 from pinterest_art_bot.domain.publication import PublicationRecord, PublicationState
+from pinterest_art_bot.museums.http import MuseumApiError
 from pinterest_art_bot.pipeline.models import (
     DiscoveryRequest,
     PipelineDecision,
 )
-from pinterest_art_bot.pipeline.runner import PipelineRunner
+from pinterest_art_bot.pipeline.runner import PipelineDiscoveryError, PipelineRunner
 from pinterest_art_bot.state.repository import InMemoryStateRepository
 from tests.conftest import FakeMuseumProvider
 
@@ -294,3 +295,20 @@ class TestPipelineRunner:
         assert summary.items[1].decision == PipelineDecision.READY
         assert summary.ready_dry_run_plans == 1
         assert summary.pinterest_writes == 0
+
+    @pytest.mark.asyncio
+    async def test_discovery_http_error_is_wrapped_for_fallback(self):
+        class BrokenProvider(FakeMuseumProvider):
+            async def discover(self, page_size=20, cursor=None, offset=None):
+                raise MuseumApiError("HTTP 410 for https://example.com/search", status_code=410)
+
+        runner = PipelineRunner(
+            providers={"met": BrokenProvider()},  # type: ignore[dict-item]
+            state_repo=InMemoryStateRepository(),
+        )
+
+        with pytest.raises(PipelineDiscoveryError) as exc:
+            await runner.run(DiscoveryRequest(museum="met", limit=1))
+
+        assert exc.value.museum == "met"
+        assert "HTTP 410" in str(exc.value)

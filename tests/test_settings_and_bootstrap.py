@@ -137,6 +137,30 @@ class TestApplicationGraph:
         assert len(app.boards_config.boards) > 10
         app.close()
 
+    def test_publishing_without_ai_or_opt_in_is_refused(self, tmp_path):
+        config = settings(
+            tmp_path,
+            publish_to_pinterest=True,
+            pinterest_access_token="tok",
+            ai_curation_enabled=False,
+            publish_without_ai_review=False,
+        )
+        with pytest.raises(ValueError, match="Autonomous publishing requires AI_CURATION_ENABLED"):
+            build_application(config)
+
+    def test_publishing_allowed_with_publish_without_ai_review(self, tmp_path):
+        config = settings(
+            tmp_path,
+            publish_to_pinterest=True,
+            pinterest_access_token="tok",
+            ai_curation_enabled=False,
+            publish_without_ai_review=True,
+        )
+        app = build_application(config)
+        assert app.settings.can_publish is True
+        assert app.runner.analysis_service is None
+        app.close()
+
 
 class TestSchedulerGate:
     def test_refuses_to_start_when_disabled(self, tmp_path):
@@ -333,3 +357,100 @@ class TestNewSettings:
 def test_deny_rights_status_cannot_be_configured_for_automatic_publication(status):
     with pytest.raises(ValueError, match="permissive rights"):
         Settings(_env_file=None, rights_auto_publishable_statuses=[status])
+
+
+class TestDestinationSettings:
+    def test_empty_or_unset_destination_normalizes_to_none(self):
+        assert Settings(_env_file=None).pinterest_pin_destination_url is None  # type: ignore[call-arg]
+        assert (
+            Settings(
+                _env_file=None, pinterest_pin_destination_url="   "
+            ).pinterest_pin_destination_url  # type: ignore[call-arg]
+            is None
+        )
+
+    def test_valid_https_destination_is_accepted(self):
+        url = "https://www.instagram.com/example_account/"
+        config = Settings(_env_file=None, pinterest_pin_destination_url=url)  # type: ignore[call-arg]
+        assert config.pinterest_pin_destination_url == url
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://www.instagram.com/example_account/",
+            "/example_account/",
+            "www.instagram.com/example_account/",
+            "https://",
+            "https:///example_account/",
+        ],
+    )
+    def test_invalid_destination_url_is_rejected(self, bad_url):
+        with pytest.raises(ValidationError, match="PINTEREST_PIN_DESTINATION_URL"):
+            Settings(_env_file=None, pinterest_pin_destination_url=bad_url)  # type: ignore[call-arg]
+
+    async def test_dry_run_plan_reflects_wired_destination_without_side_effects(self, tmp_path):
+        from io import BytesIO
+
+        import httpx
+        from PIL import Image
+
+        from pinterest_art_bot.domain.artwork import Artwork, ArtworkIdentity, ImageInfo
+        from pinterest_art_bot.domain.publication import PublicationState
+        from pinterest_art_bot.pipeline.models import DiscoveryMode, DiscoveryRequest
+
+        dest = "https://www.instagram.com/example_account/"
+        cta = "Follow for daily art."
+        app = build_application(
+            settings(
+                tmp_path,
+                pinterest_pin_destination_url=dest,
+                pinterest_pin_call_to_action=cta,
+            )
+        )
+        try:
+            artwork = Artwork(
+                identity=ArtworkIdentity(source="artic", source_object_id="999"),
+                title="Impression, Sunrise",
+                artist_name="Claude Monet",
+                creation_date_text="1872",
+                medium="Oil on canvas",
+                style_raw="Impressionism",
+                museum_name="Art Institute of Chicago",
+                museum_object_url="https://www.artic.edu/artworks/999",
+                public_domain=True,
+                primary_image=ImageInfo(url="https://example.com/monet.jpg", width=800, height=800),
+            )
+
+            class FakeProvider:
+                source_id = "artic"
+
+                async def get_artwork(self, object_id: str):
+                    return artwork
+
+            buf = BytesIO()
+            Image.new("RGB", (800, 800), (120, 140, 160)).save(buf, format="JPEG")
+            image_bytes = buf.getvalue()
+            transport = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, headers={"Content-Type": "image/jpeg"}, content=image_bytes
+                )
+            )
+            app.runner.providers = {"artic": FakeProvider()}  # type: ignore[assignment]
+
+            async with httpx.AsyncClient(transport=transport) as http_client:
+                summary = await app.runner.run(
+                    DiscoveryRequest(
+                        museum="artic",
+                        object_ids=["999"],
+                        mode=DiscoveryMode.OBJECT_ID,
+                        publish=False,
+                    ),
+                    http_client=http_client,
+                )
+            assert summary.ready_dry_run_plans == 1
+            assert summary.plans[0].pin_metadata.link == dest
+            assert cta in summary.plans[0].pin_metadata.description
+            assert "Source: Art Institute of Chicago" in summary.plans[0].pin_metadata.description
+            assert await app.state_repo.count_records_by_state(PublicationState.PUBLISHED) == 0
+        finally:
+            app.close()

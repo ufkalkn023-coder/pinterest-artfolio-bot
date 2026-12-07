@@ -24,6 +24,7 @@ async def ambiguous_record(
     artwork_id: str = "met:436535",
     board_id: str | None = "1000",
     link: str | None = "https://www.metmuseum.org/art/436535",
+    source_url: str | None = None,
     image_url: str | None = "https://images.metmuseum.org/436535.jpg",
     pin_id: str | None = None,
 ) -> PublicationRecord:
@@ -35,6 +36,7 @@ async def ambiguous_record(
         board_id=board_id,
     )
     record.link = link
+    record.source_url = source_url
     record.image_url_used = image_url
     record.pin_id = pin_id
     record.transition_to(PublicationState.PUBLISHING, reason="write started")
@@ -127,6 +129,141 @@ class TestBoardScan:
             )
         )
         await ambiguous_record(repo, board_id=board.id, pin_id=None)
+
+        summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+
+        assert summary.reconciled == 1
+        record = await repo.get_record("met:436535")
+        assert record is not None
+        assert record.state == PublicationState.RECONCILED
+
+
+class TestSharedDestinationLinkSafety:
+    """Shared destination URLs (e.g. Instagram) must never act as a per-artwork ID."""
+
+    async def test_shared_destination_link_does_not_match_other_artwork(self):
+        repo = InMemoryStateRepository()
+        client = StubPinterestClient()
+        board = await client.create_board(CreateBoardRequest(name="Impressionism"))
+        shared_dest = "https://www.instagram.com/artfolio.db/"
+        # Another artwork's Pin on the same board shares the destination link.
+        await client.create_pin(
+            CreatePinRequest(
+                board_id=board.id,
+                title="Other artwork",
+                description="Source: Met (https://www.metmuseum.org/art/999999)",
+                link=shared_dest,
+                media_source_url="https://images.metmuseum.org/999999.jpg",
+            )
+        )
+        await ambiguous_record(
+            repo,
+            board_id=board.id,
+            link=shared_dest,
+            source_url="https://www.metmuseum.org/art/436535",
+            image_url="https://images.metmuseum.org/436535.jpg",
+        )
+
+        summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+
+        assert summary.published == 0
+        assert summary.reconciled == 1
+        record = await repo.get_record("met:436535")
+        assert record is not None
+        assert record.state == PublicationState.RECONCILED
+
+    async def test_pin_found_on_board_by_source_url_in_description(self):
+        repo = InMemoryStateRepository()
+        client = StubPinterestClient()
+        board = await client.create_board(CreateBoardRequest(name="Impressionism"))
+        shared_dest = "https://www.instagram.com/artfolio.db/"
+        source_url = "https://www.metmuseum.org/art/436535"
+        pin = await client.create_pin(
+            CreatePinRequest(
+                board_id=board.id,
+                title="Our artwork",
+                description=f"Public domain.\nSource: The Met ({source_url})",
+                link=shared_dest,
+                media_source_url="https://i.pinimg.com/rehosted.jpg",
+            )
+        )
+        await ambiguous_record(
+            repo,
+            board_id=board.id,
+            link=shared_dest,
+            source_url=source_url,
+            image_url="https://images.metmuseum.org/436535.jpg",
+        )
+
+        summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+
+        assert summary.published == 1
+        record = await repo.get_record("met:436535")
+        assert record is not None
+        assert record.pin_id == pin.id
+        assert record.state == PublicationState.PUBLISHED
+
+    async def test_complete_scan_with_source_url_and_no_match_resolves_to_reconciled(self):
+        repo = InMemoryStateRepository()
+        client = StubPinterestClient()
+        board = await client.create_board(CreateBoardRequest(name="Impressionism"))
+        await ambiguous_record(
+            repo,
+            board_id=board.id,
+            link="https://www.instagram.com/artfolio.db/",
+            source_url="https://www.metmuseum.org/art/436535",
+        )
+
+        summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+
+        assert summary.reconciled == 1
+        record = await repo.get_record("met:436535")
+        assert record is not None
+        assert record.state == PublicationState.RECONCILED
+
+    async def test_shared_link_without_source_url_requires_manual_review_never_reconciled(self):
+        repo = InMemoryStateRepository()
+        client = StubPinterestClient()
+        board = await client.create_board(CreateBoardRequest(name="Impressionism"))
+        shared_dest = "https://www.instagram.com/artfolio.db/"
+        # Even if another Pin on the board has the same shared link, it must NOT match,
+        # and a complete scan without a per-artwork source_url must NOT mark RECONCILED.
+        await client.create_pin(
+            CreatePinRequest(
+                board_id=board.id,
+                title="Other artwork",
+                description="No source URL in description",
+                link=shared_dest,
+                media_source_url="https://images.metmuseum.org/other.jpg",
+            )
+        )
+        await ambiguous_record(
+            repo,
+            board_id=board.id,
+            link=shared_dest,
+            source_url="",
+            image_url="https://images.metmuseum.org/436535.jpg",
+        )
+
+        summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
+
+        assert summary.published == 0
+        assert summary.reconciled == 0
+        assert summary.manual_review_required == 1
+        record = await repo.get_record("met:436535")
+        assert record is not None
+        assert record.state == PublicationState.AMBIGUOUS
+
+    async def test_legacy_record_without_source_url_matches_and_proves_absence_by_link(self):
+        repo = InMemoryStateRepository()
+        client = StubPinterestClient()
+        board = await client.create_board(CreateBoardRequest(name="Impressionism"))
+        await ambiguous_record(
+            repo,
+            board_id=board.id,
+            link="https://www.metmuseum.org/art/436535",
+            source_url=None,
+        )
 
         summary = await AmbiguousWriteReconciler(client, repo).reconcile_all()
 
