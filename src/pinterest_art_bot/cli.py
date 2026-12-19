@@ -666,6 +666,7 @@ def run_ingest(app: Application, args: argparse.Namespace) -> int:
     print(f" Retryable Prior Attempts:       {summary.retries_considered}")
     print(f" Classified (HIGH Confidence):   {summary.high_confidence_classified}")
     print(f" Held for Review:                {summary.held_for_review}")
+    print(f" Pin Budget Exhausted:           {summary.pin_budget_exhausted}")
     print(f" Board Routable:                 {summary.board_routed}")
     print(f" Board ID Missing:               {summary.board_id_missing}")
     print(f" Board Budget Exhausted:         {summary.board_budget_exhausted}")

@@ -472,16 +472,30 @@ class PipelineRunner:
                     await client.aclose()
         if self.publisher is not None:
             summary.pinterest_write_attempts = self.publisher.write_calls_this_run
+        cursor_held = (
+            publish
+            and not curated
+            and request.offset is None
+            and request.rotate
+            and summary.pin_budget_exhausted > 0
+            and (summary.published > 0 or pin_budget == 0)
+        )
+        if cursor_held:
+            await self.state_repo.set_cursor(cursor_name, resume_from)
         await self._record_run(run_id, request, summary, started_at, error=None)
 
         logger.info(
             "pipeline_run_completed",
             run_id=run_id,
             fetched=summary.fetched,
+            image_invalid=summary.image_invalid,
+            high_confidence=summary.high_confidence_classified,
             ready=summary.ready_dry_run_plans,
             published=summary.published,
             ambiguous=summary.publish_ambiguous,
             held=summary.held_for_review,
+            pin_budget_exhausted=summary.pin_budget_exhausted,
+            cursor_held=cursor_held,
             errors=summary.errors,
             writes=summary.pinterest_writes,
         )
@@ -1071,13 +1085,21 @@ class PipelineRunner:
                     ConfidenceLevel.NONE,
                 }:
                     summary.held_for_review += 1
+                    reason = (
+                        conflict or classification.reason or "Classification uncertain; skipped"
+                    )
+                    logger.info(
+                        "gate_held_classification",
+                        canonical_id=canonical_id,
+                        level=classification.confidence_level.value,
+                        confidence=classification.confidence,
+                        reason=reason,
+                    )
                     return PipelineItemResult(
                         canonical_id=canonical_id,
                         title=title,
                         decision=PipelineDecision.CLASSIFICATION_UNCERTAIN,
-                        reason=conflict
-                        or classification.reason
-                        or "Classification uncertain; skipped",
+                        reason=reason,
                     )
                 if self.analysis_service is None:
                     if not non_ai_publish_mode:
@@ -1300,7 +1322,7 @@ class PipelineRunner:
             case PipelineDecision.BOARD_BUDGET_EXHAUSTED:
                 summary.board_budget_exhausted += 1
             case PipelineDecision.PIN_BUDGET_EXHAUSTED:
-                summary.held_for_review += 1
+                summary.pin_budget_exhausted += 1
             case _:
                 pass
 

@@ -153,6 +153,7 @@ class PipelineRunSummary(BaseModel):
     board_routed: int = 0
     board_id_missing: int = 0
     board_budget_exhausted: int = 0
+    pin_budget_exhausted: int = 0
     ready_dry_run_plans: int = 0
     published: int = 0
     publish_ambiguous: int = 0
